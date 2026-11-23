@@ -21,6 +21,9 @@ let activeSeq = 0;
 const activeSince = new Map();
 let maintenance = null;
 let releaseMaintenance = null;
+// 连续对话时不要每个请求都重跑 adoptServer + /health：命中近期健康缓存直接转发，
+// 这是首 token 之外最容易造成“每轮都慢半拍”的地方。
+let lastHealth = { port: 0, at: 0, ok: false };
 
 /** 模型切换期间先关门：新请求排到 barrier 后面，避免请求刚拿到旧 server 就被换模型打断。 */
 export function beginGatewayMaintenance() {
@@ -63,7 +66,7 @@ function json(res, code, obj) {
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
   });
-    res.end(body);
+  res.end(body);
 }
 
 function readBody(req, limit = 64 * 1024 * 1024) {
@@ -299,12 +302,18 @@ export function setSwitchHandler(fn) {
 
 async function ensureModel(cfg, rec) {
   return enqueue(async () => {
-    // 先接管别的进程/上一次启动的 llama-server，避免重复启动占端口。
-    const current = (await adoptServer(cfg)) || serverStatus();
+    // 只有状态不是 running 时才扫描进程；健康检查也做 8 秒缓存。
+    let current = serverStatus();
+    if (current.status !== 'running') {
+      current = (await adoptServer(cfg)) || serverStatus();
+    }
     const samePath = current.status === 'running' && current.modelPath && rec.firstGguf &&
       current.modelPath.toLowerCase() === rec.firstGguf.toLowerCase();
     if (samePath) {
+      const cached = lastHealth.ok && lastHealth.port === current.port && Date.now() - lastHealth.at < 8000;
+      if (cached) return current;
       const healthy = await healthCheck(current.port);
+      lastHealth = { port: current.port, at: Date.now(), ok: healthy.ok };
       if (healthy.ok) return current;
     }
     // 不再先 stop：startServer 内部会先在新端口拉起候选模型，健康后再回收旧进程。
@@ -316,6 +325,7 @@ async function ensureModel(cfg, rec) {
       familyId: rec.familyId,
       quantId: rec.quantId,
     }, { alias: rec.modelId, timeoutSec: Number(fresh.runtime.timeoutSec) || 600 });
+    lastHealth = { port: server.port || 0, at: Date.now(), ok: server.status === 'running' };
     if (!samePath && switchHandler) {
       await switchHandler(rec.modelId, server).catch(() => {});
     }

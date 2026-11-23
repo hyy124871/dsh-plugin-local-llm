@@ -36,8 +36,12 @@ function defaultModelsDir() {
   return path.join(os.homedir(), 'llama-models');
 }
 
+export function newApiKey(prefix = 'llm') {
+  return prefix + '-' + crypto.randomBytes(16).toString('hex');
+}
+
 function randomKey() {
-  return 'llm-' + crypto.randomBytes(16).toString('hex');
+  return newApiKey('llm');
 }
 
 export function defaults() {
@@ -85,6 +89,27 @@ export function defaults() {
       warmup: true,
       reasoningEffort: 'default',
       timeoutSec: 600,
+    },
+    apiService: {
+      // 给局域网里的手机 / 另一台电脑用；默认关闭，需要手动开启。
+      enabled: false,
+      allowLan: true,
+      port: 18082,
+      actualPort: 0,
+      requireKey: true,
+      apiKey: newApiKey('api'),
+      cors: '*',
+      lastError: '',
+    },
+    media: {
+      // 生图/生视频走 ComfyUI 的模型目录；只做下载与目录接入，推理由 ComfyUI 负责。
+      enabled: true,
+      backend: 'comfyui',
+      comfyDir: '',
+      comfyUrl: 'http://127.0.0.1:8188',
+      autoStart: false,
+      modelsDir: '',
+      lastError: '',
     },
     gateway: {
       enabled: true,
@@ -150,6 +175,12 @@ export function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     const merged = merge(d, raw);
     if (!merged.apiKey) merged.apiKey = randomKey();
+    if (!isObject(merged.apiService)) merged.apiService = d.apiService;
+    if (!merged.apiService.apiKey) {
+      merged.apiService.apiKey = newApiKey('api');
+      writeConfig(merged);
+    }
+    if (!isObject(merged.media)) merged.media = d.media;
     if (!Array.isArray(merged.importedModels)) merged.importedModels = [];
     if (!Array.isArray(merged.extraModelDirs)) merged.extraModelDirs = [];
     if (!isObject(merged.placements)) merged.placements = {};
@@ -191,6 +222,19 @@ export function patchConfig(patch) {
     if (!['auto', 'f16', 'q8_0', 'q4_0'].includes(next.runtime.kvCache)) next.runtime.kvCache = 'auto';
     if (!isObject(next.runtime.modelContexts)) next.runtime.modelContexts = {};
     if (!['default', 'off', 'low', 'medium', 'high'].includes(next.runtime.reasoningEffort)) next.runtime.reasoningEffort = 'default';
+  }
+  if (next.apiService) {
+    next.apiService.port = clampInt(next.apiService.port, 1024, 65535, 18082);
+    next.apiService.allowLan = Boolean(next.apiService.allowLan);
+    next.apiService.requireKey = next.apiService.requireKey !== false;
+    if (!next.apiService.apiKey) next.apiService.apiKey = newApiKey('api');
+    if (typeof next.apiService.cors !== 'string' || !next.apiService.cors.trim()) next.apiService.cors = '*';
+  }
+  if (next.media) {
+    if (!['comfyui', 'disabled'].includes(next.media.backend)) next.media.backend = 'comfyui';
+    if (typeof next.media.comfyUrl === 'string') next.media.comfyUrl = next.media.comfyUrl.trim().replace(/\/+$/, '');
+    if (typeof next.media.comfyDir === 'string') next.media.comfyDir = expandHome(next.media.comfyDir);
+    if (typeof next.media.modelsDir === 'string' && next.media.modelsDir) next.media.modelsDir = expandHome(next.media.modelsDir);
   }
   if (next.gateway) {
     next.gateway.port = clampInt(next.gateway.port, 1024, 65535, 18081);
@@ -238,11 +282,17 @@ export function mask(v) {
 
 /** 给前端的配置视图（密钥掩码）。 */
 export function publicConfig(cfg) {
+  const api = cfg.apiService || {};
   return {
     ...cfg,
     apiKeyMasked: mask(cfg.apiKey),
     hfTokenMasked: mask(cfg.hfToken),
     hfToken: cfg.hfToken ? mask(cfg.hfToken) : '',
+    apiService: {
+      ...api,
+      apiKey: mask(api.apiKey),
+      apiKeyMasked: mask(api.apiKey),
+    },
   };
 }
 

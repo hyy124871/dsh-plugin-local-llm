@@ -10,15 +10,16 @@ import { ensureDir, expandHome, patchConfig, DATA_DIR } from './settings.mjs';
 import { scanImported, removeImported } from './importer.mjs';
 import { modelContextLength } from './runtime.mjs';
 
-const HF_APIS = ['https://hf-mirror.com/api/models', 'https://huggingface.co/api/models'];
+const HF_APIS = ['https://hf-mirror.com/api/models', 'https://aifasthub.com/api/models', 'https://huggingface.co/api/models'];
 const TREE_TTL = 15 * 60 * 1000;
 const treeCache = new Map();
 const jobs = new Map();
 const JOBS_FILE = path.join(DATA_DIR, 'downloads.json');
 
 export const SOURCES = [
-  { id: 'auto', label: '自动（推荐）', hint: '按 hf-mirror → 魔搭 → HF 官方顺序自动回退' },
+  { id: 'auto', label: '自动（推荐）', hint: '按 hf-mirror → AIFastHub → 魔搭 → HF 官方顺序自动回退' },
   { id: 'hf-mirror', label: 'hf-mirror（国内镜像）', base: 'https://hf-mirror.com', hint: '国内最稳，推荐' },
+  { id: 'aifasthub', label: 'AIFastHub（国内镜像）', base: 'https://aifasthub.com', hint: 'hf-mirror 不可用时的备用镜像' },
   { id: 'modelscope', label: 'ModelScope（魔搭）', base: 'https://modelscope.cn/models', hint: '阿里魔搭，国内直连' },
   { id: 'hf', label: 'HuggingFace（官方）', base: 'https://huggingface.co', hint: '官方源，国内可能需要代理' },
 ];
@@ -32,7 +33,7 @@ function fmtBytes(n) {
 }
 
 function authHeaders(cfg) {
-  const h = { 'user-agent': 'dsh-plugin-local-llm/0.2.2' };
+  const h = { 'user-agent': 'dsh-plugin-local-llm/1.0.0' };
   if (cfg?.hfToken) h.authorization = 'Bearer ' + cfg.hfToken;
   return h;
 }
@@ -43,8 +44,10 @@ function withTimeout(ms) {
   return { signal: ctrl.signal, clear: () => clearTimeout(timer) };
 }
 
-export async function listRepoFiles(repo, cfg = {}) {
-  const hit = treeCache.get(repo);
+export async function listRepoFiles(repo, cfg = {}, opts = {}) {
+  const extRe = opts.extensions || /\.gguf$/i;
+  const cacheKey = repo + '|' + String(extRe);
+  const hit = treeCache.get(cacheKey);
   if (hit && Date.now() - hit.at < TREE_TTL) return hit.files;
   let lastErr = null;
   // huggingface.co 在国内网络常被 ECONNRESET；hf-mirror 的 API 与文件树一致，先走镜像再回落官方。
@@ -56,9 +59,9 @@ export async function listRepoFiles(repo, cfg = {}) {
       if (!res.ok) throw new Error(`读取仓库清单失败 HTTP ${res.status}`);
       const list = await res.json();
       const files = (Array.isArray(list) ? list : [])
-        .filter((x) => x.type === 'file' && /\.gguf$/i.test(x.path))
+        .filter((x) => x.type === 'file' && extRe.test(x.path))
         .map((x) => ({ path: x.path, size: Number(x.size) || 0 }));
-      treeCache.set(repo, { at: Date.now(), files });
+      treeCache.set(cacheKey, { at: Date.now(), files });
       return files;
     } catch (e) {
       lastErr = e;
@@ -78,6 +81,7 @@ export function pickQuantFiles(all, quant, family) {
   let hits = all.filter((f) => {
     const p = f.path;
     if (EXCLUDE.test(p)) return false;
+    if (quant?.exclude && new RegExp(String(quant.exclude), 'i').test(p)) return false;
     const lowerPath = p.toLowerCase();
     const base = p.split('/').pop().toLowerCase();
     return lowerPath.startsWith(lower + '/') || base.includes(lower) || lowerPath.includes('/' + lower + '/');
@@ -100,6 +104,8 @@ function sourceBase(source, repo) {
       return `https://huggingface.co/${repo}/resolve/main`;
     case 'hf-mirror':
       return `https://hf-mirror.com/${repo}/resolve/main`;
+    case 'aifasthub':
+      return `https://aifasthub.com/${repo}/resolve/main`;
     case 'modelscope':
       return `https://modelscope.cn/models/${repo}/resolve/master`;
     default:
@@ -122,12 +128,14 @@ export function fileUrl(cfg, repo, filePath, source) {
 export function fileUrls(cfg, repo, filePath, preferred) {
   const source = String(preferred || cfg.source || 'auto');
   const order = source === 'auto'
-    ? ['hf-mirror', 'modelscope', 'hf']
+    ? ['hf-mirror', 'aifasthub', 'modelscope', 'hf']
     : source === 'hf'
-      ? ['hf', 'hf-mirror', 'modelscope']
+      ? ['hf', 'hf-mirror', 'aifasthub', 'modelscope']
       : source === 'modelscope'
-        ? ['modelscope', 'hf-mirror', 'hf']
-        : ['hf-mirror', 'modelscope', 'hf'];
+        ? ['modelscope', 'hf-mirror', 'aifasthub', 'hf']
+        : source === 'aifasthub'
+          ? ['aifasthub', 'hf-mirror', 'modelscope', 'hf']
+          : ['hf-mirror', 'aifasthub', 'modelscope', 'hf'];
   return [...new Set(order)].map((s) => ({ source: s, url: fileUrl(cfg, repo, filePath, s) }));
 }
 
@@ -453,6 +461,29 @@ export function cancelDownload(familyId, quantId) {
   }
   persistJobs();
   return publicJob(job);
+}
+
+/** 只删除下载历史记录，不动已下载的文件，也不影响正在跑的任务。 */
+export function removeDownloadJob(familyId, quantId) {
+  const key = modelKey(familyId, quantId);
+  const job = jobs.get(key);
+  if (!job) return { removed: false, key };
+  if (job.status === 'running' || job.status === 'resolving') throw new Error('任务仍在进行，先取消再删除记录');
+  jobs.delete(key);
+  persistJobs();
+  return { removed: true, key };
+}
+
+export function clearFinishedJobs() {
+  let removed = 0;
+  for (const [key, job] of jobs) {
+    if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled' || job.status === 'interrupted') {
+      jobs.delete(key);
+      removed += 1;
+    }
+  }
+  persistJobs();
+  return { removed };
 }
 
 function insideAny(roots, p) {

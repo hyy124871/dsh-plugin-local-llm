@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { DATA_DIR, ensureDir, loadConfig } from './settings.mjs';
 import { snapshot, action, boot, VERSION, setContext, setHostContext, startModelWatcher } from './service.mjs';
 import { stopGateway } from './gateway.mjs';
+import { stopApiService } from './api-service.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
 
 export const name = 'dsh-plugin-local-llm';
@@ -375,6 +376,7 @@ export function apply(ctx, config = {}) {
 
   try {
     ctx.effect(() => () => stopGateway(), 'local-llm: gateway');
+    ctx.effect(() => () => stopApiService(), 'local-llm: api-service');
   } catch {
     /* older hosts */
   }

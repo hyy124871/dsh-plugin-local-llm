@@ -663,12 +663,15 @@ function pushLog(line) {
 }
 
 async function waitReady(port, timeoutSec, candidate = server) {
-  const deadline = Date.now() + timeoutSec * 1000;
+  const started = Date.now();
+  const deadline = started + timeoutSec * 1000;
   while (Date.now() < deadline) {
     if (candidate.status === 'error' || candidate.status === 'stopped') return false;
-    const h = await health(port);
+    const h = await health(port, 1800);
     if (h.ok) return true;
-    await new Promise((r) => setTimeout(r, 1200));
+    // 前 15 秒用 500ms 快探，模型一就绪就立刻返回；之后退到 1s，避免长时间空转。
+    const age = Date.now() - started;
+    await new Promise((r) => setTimeout(r, age < 15000 ? 500 : 1000));
   }
   return false;
 }

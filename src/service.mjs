@@ -11,15 +11,18 @@ import {
 } from './settings.mjs';
 import { allFamilies, evaluate, describe, findFamily } from './catalog.mjs';
 import { detect, diskFree } from './hardware.mjs';
-import { scanModels, startDownload, cancelDownload, removeModel, listJobs, SOURCES, freeGB, formatBytes } from './download.mjs';
+import { scanModels, startDownload, cancelDownload, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, SOURCES, freeGB, formatBytes } from './download.mjs';
 import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength } from './runtime.mjs';
 import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs } from './gateway.mjs';
+import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey } from './api-service.mjs';
+import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaBackendStatus, mediaPaths } from './media.mjs';
+import { MEDIA_FAMILIES, MEDIA_SOURCES } from './media-catalog.mjs';
 import { setHost as setHarnessHost, syncProvider, setDefaultModel, restoreDefaultModel, harnessStatus, resetDefaultIfMissing, currentDefaultModel, compactionDebug } from './harness.mjs';
 import { importPath, scanImported, removeImported } from './importer.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
 import { checkPluginUpdate, pluginUpdateStatus, applyPluginUpdate, setPluginUpdateUrl } from './self-update.mjs';
 
-const VERSION = '1.0.0-preview';
+const VERSION = '1.0.0-internal';
 let rootCtx = null;
 let booted = false;
 let bootError = null;
@@ -393,6 +396,7 @@ export async function boot() {
   try {
     await adoptServer(cfg);
     await startGateway(cfg);
+    await startApiService(cfg);
     setSwitchHandler(handleGatewaySwitch);
     startModelWatcher();
     // 给 Harness provider 的端点用网关真实端口，随后异步同步一次。
@@ -425,7 +429,7 @@ export async function boot() {
           .catch(() => {});
       }, 1500);
     }
-    return { ok: true, gateway: gatewayStatus(), server: serverStatus() };
+    return { ok: true, gateway: gatewayStatus(), apiService: apiServiceStatus(), server: serverStatus() };
   } catch (e) {
     bootError = e.message;
     return { ok: false, error: e.message };
@@ -441,8 +445,13 @@ export async function snapshot(opts = {}) {
   const runtime = detectRuntime(cfg, Boolean(opts.forceRuntime));
   const server = serverStatus();
   const gateway = gatewayStatus();
+  const apiService = apiServiceStatus();
   const harness = harnessStatus();
   const jobs = listJobs();
+  const mediaJobs = listMediaJobs();
+  const mediaBackend = await mediaBackendStatus(cfg);
+  const media = scanMedia(cfg);
+  const mediaPathsInfo = mediaPaths(cfg);
   const disk = {
     modelsDir: cfg.modelsDir,
     freeGB: freeGB(cfg.modelsDir),
@@ -473,6 +482,17 @@ export async function snapshot(opts = {}) {
     jobs,
     server,
     sources: SOURCES,
+    mediaSources: MEDIA_SOURCES,
+    apiService,
+    media: {
+      ...cfg.media,
+      ...mediaPathsInfo,
+      backend: mediaBackend,
+      families: media,
+      jobs: mediaJobs,
+      totalFamilies: MEDIA_FAMILIES.length,
+      installed: media.filter((m) => m.installed).length,
+    },
     runtime: {
       ...runtime,
       job: runtimeJobInfo(),
@@ -588,7 +608,7 @@ async function pickDirectory() {
 
 const SAFE_PATCH_KEYS = new Set([
   'modelsDir', 'extraModelDirs', 'source', 'hfToken', 'download', 'runtime', 'gateway', 'harness',
-  'apiKey', 'customModels', 'importedModels', 'placements', 'enabled',
+  'apiKey', 'apiService', 'media', 'customModels', 'importedModels', 'placements', 'enabled',
 ]);
 
 function sanitizePatch(body) {
@@ -628,9 +648,10 @@ export async function action(body = {}) {
       const patch = sanitizePatch(body.patch || {});
       if (!Object.keys(patch).length) throw new Error('没有可写入的字段');
       const next = patchConfig(patch);
+      if ('apiService' in patch) await restartApiService(next);
       // 路径/上下文变化后 provider 的 model 列表要跟着更新。
       setTimeout(() => { bgSync().catch(() => {}); }, 400);
-      return { ok: true, config: publicConfig(next) };
+      return { ok: true, config: publicConfig(next), apiService: apiServiceStatus() };
     }
 
     case 'detect':
@@ -650,6 +671,40 @@ export async function action(body = {}) {
 
     case 'cancel':
       return { ok: true, job: cancelDownload(body.familyId, body.quantId) };
+
+    case 'removeDlRecord':
+      return { ok: true, ...removeDownloadJob(body.familyId, body.quantId), jobs: listJobs() };
+
+    case 'clearDlRecords':
+      return { ok: true, ...clearFinishedJobs(), jobs: listJobs() };
+
+    case 'mediaDownload': {
+      const job = await startMediaDownload(cfg, body.familyId, {
+        source: body.source,
+        force: Boolean(body.force),
+      });
+      return { ok: true, job, jobs: listMediaJobs() };
+    }
+
+    case 'mediaCancel':
+      return { ok: true, job: cancelMediaDownload(body.familyId), jobs: listMediaJobs() };
+
+    case 'mediaRemoveRecord':
+      return { ok: true, ...removeMediaJob(body.familyId), jobs: listMediaJobs() };
+
+    case 'mediaClearRecords':
+      return { ok: true, ...clearMediaJobs(), jobs: listMediaJobs() };
+
+    case 'mediaScan':
+      return { ok: true, families: scanMedia(cfg), paths: mediaPaths(cfg) };
+
+    case 'mediaBackend': {
+      const backend = await mediaBackendStatus(cfg);
+      return { ok: true, backend, paths: mediaPaths(cfg) };
+    }
+
+    case 'mediaOpenFolder':
+      return openFolder(mediaPaths(cfg).modelsDir);
 
     case 'remove': {
       let familyId = body.familyId;
@@ -898,6 +953,32 @@ export async function action(body = {}) {
       await restartGateway(loadConfig());
       setTimeout(() => { bgSync().catch(() => {}); }, 200);
       return { ok: true, gateway: gatewayStatus() };
+    }
+
+    case 'apiServiceStart': {
+      patchConfig({ apiService: { enabled: true, lastError: '' } });
+      const st = await restartApiService(loadConfig());
+      return { ok: true, apiService: st };
+    }
+
+    case 'apiServiceStop': {
+      patchConfig({ apiService: { enabled: false } });
+      stopApiService();
+      return { ok: true, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceRestart': {
+      const st = await restartApiService(loadConfig());
+      return { ok: true, apiService: st };
+    }
+
+    case 'apiServiceKey':
+      return { ok: true, key: apiServiceKey() };
+
+    case 'apiServiceNewKey': {
+      const key = newApiServiceKey();
+      await restartApiService(loadConfig());
+      return { ok: true, key, apiService: apiServiceStatus() };
     }
 
     case 'serverLogs':

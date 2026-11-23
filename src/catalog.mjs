@@ -30,28 +30,6 @@ export const FAMILIES = [
       { id: 'Q8_0', label: 'Q8_0 · 8-bit', bits: 8, gb: 2.08, match: 'Qwen3.8-2B-Q8_0', note: '画质优先' },
     ],
   },
-  {
-    id: 'qwen3.8-27b',
-    name: 'Qwen3.8 27B',
-    vendor: 'Qwen',
-    params: '27B',
-    paramsB: 27,
-    arch: 'Dense',
-    mode: 'dense',
-    tag: '高质量',
-    tier: 2,
-    repo: 'unsloth/Qwen3.8-27B-GGUF',
-    sourceRepo: 'Qwen/Qwen3.8-27B',
-    license: 'Apache-2.0',
-    homepage: 'https://huggingface.co/Qwen/Qwen3.8-27B',
-    note: 'Qwen3.8 官方 27B 稠密模型；16GB 内存建议 IQ2/Q2，Q4 约 16.6GB 需要 24GB 以上内存或更多显存。',
-    quants: [
-      { id: 'UD-IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 7.21, match: 'Qwen3.8-27B-UD-IQ2_XXS', note: '最小档' },
-      { id: 'UD-Q2_K_XL', label: 'Q2_K_XL · 2-bit', bits: 2, gb: 9.95, match: 'Qwen3.8-27B-UD-Q2_K_XL' },
-      { id: 'UD-Q3_K_XL', label: 'Q3_K_XL · 3-bit', bits: 3, gb: 13.15, match: 'Qwen3.8-27B-UD-Q3_K_XL' },
-      { id: 'UD-Q4_K_M', label: 'Q4_K_M · 4-bit', bits: 4, gb: 16.56, match: 'Qwen3.8-27B-UD-Q4_K_M', note: '需 24GB+' },
-    ],
-  },
   // ---- Kimi K2.6：官方 1T 开源权重；16GB 机器只能选社区 35B-A3B 蒸馏 ----
   {
     id: 'kimi-k2.6-1t',
@@ -414,12 +392,37 @@ export const FAMILIES = [
       { id: 'UD-Q4_K_XL', label: 'Q4_K_XL · 4-bit', bits: 4, gb: 103.7, match: 'UD-Q4_K_XL', note: '画质优先' },
     ],
   },
+  // ---- GLM-5.3 系列：744B 旗舰 / 321B Flash / 161B REAP 蒸馏 / DGX Spark 2-bit ----
+  {
+    id: 'glm-5.3',
+    name: 'GLM-5.3',
+    vendor: 'Z.ai',
+    params: '744B',
+    paramsB: 744,
+    arch: 'MoE',
+    mode: 'moe',
+    tag: '旗舰蒸馏',
+    tier: 1,
+    repo: 'unsloth/GLM-5.3-GGUF',
+    sourceRepo: 'zai-org/GLM-5.3',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/zai-org/GLM-5.3',
+    note: 'GLM-5.3 完整 744B MoE，最小 UD-IQ1_S 约 202GB；适合 256GB 内存工作站。体积太大，普通笔记本只建议看 Flash 系列。',
+    quants: [
+      { id: 'UD-IQ1_S', label: 'IQ1_S · 1-bit', bits: 1, gb: 201.83, match: 'UD-IQ1_S', note: '最小档' },
+      { id: 'UD-IQ1_M', label: 'IQ1_M · 1-bit', bits: 1, gb: 212.8, match: 'UD-IQ1_M' },
+      { id: 'UD-IQ2_M', label: 'IQ2_M · 2-bit', bits: 2, gb: 222.19, match: 'UD-IQ2_M' },
+      { id: 'UD-Q2_K_XL', label: 'Q2_K_XL · 2-bit', bits: 2, gb: 236.44, match: 'UD-Q2_K_XL', note: '2-bit 均衡' },
+      { id: 'UD-Q3_K_XL', label: 'Q3_K_XL · 3-bit', bits: 3, gb: 319.41, match: 'UD-Q3_K_XL' },
+      { id: 'UD-Q4_K_XL', label: 'Q4_K_XL · 4-bit', bits: 4, gb: 435.2, match: 'UD-Q4_K_XL', note: '画质优先' },
+    ],
+  },
   {
     id: 'glm-5.3-flash',
     name: 'GLM-5.3 Flash',
     vendor: 'Z.ai',
-    params: '744B',
-    paramsB: 744,
+    params: '321B-A18B',
+    paramsB: 321,
     arch: 'MoE',
     mode: 'moe',
     tag: '旗舰',
@@ -428,16 +431,78 @@ export const FAMILIES = [
     sourceRepo: 'zai-org/GLM-5.3-Flash',
     license: 'MIT',
     homepage: 'https://huggingface.co/zai-org/GLM-5.3-Flash',
-    note: '744B MoE，最小 1-bit 档约 87GB，需要 128GB 级内存。',
+    note: '321B 总参数、约 18B 激活的 MoE；最小 1-bit 约 87GB，128GB 内存可跑，是 GLM-5.3 系列里相对可落地的旗舰。',
     quants: [
-      { id: 'UD-IQ1_S', label: 'IQ1_S · 1-bit', bits: 1, gb: 86.7, match: 'UD-IQ1_S', note: '最小档' },
-      { id: 'UD-IQ1_M', label: 'IQ1_M · 1-bit', bits: 1, gb: 90.9, match: 'UD-IQ1_M' },
-      { id: 'UD-IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 94.9, match: 'UD-IQ2_XXS' },
-      { id: 'UD-Q2_K_XL', label: 'Q2_K_XL · 2-bit', bits: 2, gb: 101.3, match: 'UD-Q2_K_XL' },
+      { id: 'UD-IQ1_S', label: 'IQ1_S · 1-bit', bits: 1, gb: 86.69, match: 'UD-IQ1_S', note: '最小档' },
+      { id: 'UD-IQ1_M', label: 'IQ1_M · 1-bit', bits: 1, gb: 90.88, match: 'UD-IQ1_M' },
+      { id: 'UD-IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 94.85, match: 'UD-IQ2_XXS' },
+      { id: 'UD-Q2_K_XL', label: 'Q2_K_XL · 2-bit', bits: 2, gb: 101.25, match: 'UD-Q2_K_XL' },
       { id: 'UD-IQ3_XXS', label: 'IQ3_XXS · 3-bit', bits: 3, gb: 112.1, match: 'UD-IQ3_XXS' },
       { id: 'UD-Q3_K_XL', label: 'Q3_K_XL · 3-bit', bits: 3, gb: 137.4, match: 'UD-Q3_K_XL' },
-      { id: 'UD-IQ4_XS', label: 'IQ4_XS · 4-bit', bits: 4, gb: 146.1, match: 'UD-IQ4_XS' },
-      { id: 'UD-Q4_K_XL', label: 'Q4_K_XL · 4-bit', bits: 4, gb: 186.0, match: 'UD-Q4_K_XL' },
+      { id: 'UD-Q4_K_XL', label: 'Q4_K_XL · 4-bit', bits: 4, gb: 185.99, match: 'UD-Q4_K_XL', note: '画质优先' },
+    ],
+  },
+  {
+    id: 'glm-5.3-flash-reap144',
+    name: 'GLM-5.3 Flash REAP144 Coder 蒸馏版',
+    vendor: 'Z.ai',
+    params: '161B-A?',
+    paramsB: 161,
+    arch: 'MoE（REAP 剪枝）',
+    mode: 'moe',
+    tag: '蒸馏量化',
+    tier: 1,
+    repo: 'lapadatbogdan/GLM-5.3-Flash-REAP144-Coder-GGUF',
+    sourceRepo: 'zai-org/GLM-5.3-Flash',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/lapadatbogdan/GLM-5.3-Flash-REAP144-Coder-GGUF',
+    note: 'GLM-5.3 Flash 的 REAP144 剪枝 + Coder 蒸馏，保留 144 个专家；Q4 约 96GB，比完整 321B 省一半内存，适合 128GB 级机器。',
+    quants: [
+      { id: 'IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 44.19, match: 'GLM-5.3-Flash-Coder-RCO-152E-IQ2_XXS', exclude: 'downIQ2|0000', note: '最小单文件' },
+      { id: 'Q3_K_M', label: 'Q3_K_M · 3-bit', bits: 3, gb: 69.9, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q3_K_M', note: '2 分片' },
+      { id: 'Q4_K_M', label: 'Q4_K_M · 4-bit', bits: 4, gb: 95.6, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q4_K_M', note: '3 分片，推荐' },
+      { id: 'Q8_0', label: 'Q8_0 · 8-bit', bits: 8, gb: 167.98, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q8_0', note: '4 分片，质量优先' },
+    ],
+  },
+  {
+    id: 'glm-5.3-flash-rco152e',
+    name: 'GLM-5.3 Flash Coder RCO152E 蒸馏版',
+    vendor: 'Z.ai',
+    params: '170B-A?',
+    paramsB: 170,
+    arch: 'MoE（RCO 蒸馏）',
+    mode: 'moe',
+    tag: '代码蒸馏',
+    tier: 1,
+    repo: 'lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF',
+    sourceRepo: 'zai-org/GLM-5.3-Flash',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF',
+    note: 'RCO-152E 代码蒸馏，152 个专家；Q4_K_M 约 96GB。和 REAP144 档二选一，偏代码与补全。',
+    quants: [
+      { id: 'IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 44.19, match: 'GLM-5.3-Flash-Coder-RCO-152E-IQ2_XXS', exclude: 'downIQ2|0000', note: '最小单文件' },
+      { id: 'Q3_K_M', label: 'Q3_K_M · 3-bit', bits: 3, gb: 69.9, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q3_K_M' },
+      { id: 'Q4_K_M', label: 'Q4_K_M · 4-bit', bits: 4, gb: 95.6, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q4_K_M', note: '推荐' },
+      { id: 'Q8_0', label: 'Q8_0 · 8-bit', bits: 8, gb: 167.98, match: 'GLM-5.3-Flash-Coder-RCO-152E-Q8_0' },
+    ],
+  },
+  {
+    id: 'glm-5.3-flash-dgx-q2',
+    name: 'GLM-5.3 Flash DGX Spark Q2 蒸馏版',
+    vendor: 'Z.ai',
+    params: '321B-A18B',
+    paramsB: 321,
+    arch: 'MoE',
+    mode: 'moe',
+    tag: 'DGX 蒸馏',
+    tier: 1,
+    repo: 'autotrust/GLM-5.3-Flash-GGUF-DGX-Spark',
+    sourceRepo: 'zai-org/GLM-5.3-Flash',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/autotrust/GLM-5.3-Flash-GGUF-DGX-Spark',
+    note: '为 DGX Spark 128GB 统一内存定制的 2-bit 量化，双分片共约 79GB；Q2 质量低于 Q3/Q4，但能在一台小主机上跑起来。',
+    quants: [
+      { id: 'Q2-DGX-Spark', label: 'Q2 · DGX Spark', bits: 2, gb: 79.1, match: 'Q2-DGX-Spark', note: '2 分片' },
     ],
   },
   {
@@ -853,9 +918,14 @@ export function findFamily(id, custom = [], extra = []) {
 export function allFamilies(custom = [], extra = []) {
   const discovered = (Array.isArray(extra) ? extra : []).map(normalizeDiscovered).filter(Boolean);
   const extraModels = (Array.isArray(custom) ? custom : []).map(normalizeCustom).filter(Boolean);
-  // 静态目录优先；在线更新与自定义只补充不覆盖。
-  const seen = new Set(FAMILIES.map((f) => f.id));
-  const merged = [...FAMILIES];
+  // 静态目录优先；同一 id 只保留第一条，避免旧条目重复或键冲突。
+  const seen = new Set();
+  const merged = [];
+  for (const f of FAMILIES) {
+    if (!f || seen.has(f.id)) continue;
+    seen.add(f.id);
+    merged.push(f);
+  }
   for (const f of [...discovered, ...extraModels]) {
     if (seen.has(f.id)) continue;
     seen.add(f.id);
