@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-local-llm",
   "version": "1.0.0-internal",
-  "description": "DeepSeek Harness 本地模型插件 1.0.0 内测：GGUF 下载与启停、局域网 API、生图视频模型部署与浅蓝色生成等待动画。",
+  "description": "DeepSeek Harness 本地模型插件 1.0.0 内测：GGUF 下载与启停、局域网 API、生图视频模型本地目录管理与浅蓝色生成等待动画。",
   "icon": "./assets/icon.svg",
   "displayName": "本地模型 · 1.0.0 内测",
   "type": "module",
@@ -49,6 +49,7 @@
     "selftest": "node scripts/test-host.mjs",
     "smoke:api": "node scripts/smoke-api.mjs",
     "smoke:media": "node scripts/smoke-media.mjs",
+    "smoke:media-layout": "node scripts/smoke-media-layout.mjs",
     "probe": "node scripts/probe-snapshot.mjs",
     "probe:resolve": "node scripts/probe-resolve.mjs",
     "probe:runtime": "node scripts/probe-runtime.mjs"

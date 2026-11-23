@@ -102,12 +102,8 @@ export function defaults() {
       lastError: '',
     },
     media: {
-      // 生图/生视频走 ComfyUI 的模型目录；只做下载与目录接入，推理由 ComfyUI 负责。
+      // 生图/生视频权重由插件自己管理：默认落在数据目录 media/models。
       enabled: true,
-      backend: 'comfyui',
-      comfyDir: '',
-      comfyUrl: 'http://127.0.0.1:8188',
-      autoStart: false,
       modelsDir: '',
       lastError: '',
     },
@@ -181,6 +177,11 @@ export function loadConfig() {
       writeConfig(merged);
     }
     if (!isObject(merged.media)) merged.media = d.media;
+    // 旧配置的媒体路径/地址不再使用；只在内存里清掉，下一次写配置时自然消失。
+    delete merged.media.comfyDir;
+    delete merged.media.comfyUrl;
+    delete merged.media.autoStart;
+    delete merged.media.backend;
     if (!Array.isArray(merged.importedModels)) merged.importedModels = [];
     if (!Array.isArray(merged.extraModelDirs)) merged.extraModelDirs = [];
     if (!isObject(merged.placements)) merged.placements = {};
@@ -231,9 +232,11 @@ export function patchConfig(patch) {
     if (typeof next.apiService.cors !== 'string' || !next.apiService.cors.trim()) next.apiService.cors = '*';
   }
   if (next.media) {
-    if (!['comfyui', 'disabled'].includes(next.media.backend)) next.media.backend = 'comfyui';
-    if (typeof next.media.comfyUrl === 'string') next.media.comfyUrl = next.media.comfyUrl.trim().replace(/\/+$/, '');
-    if (typeof next.media.comfyDir === 'string') next.media.comfyDir = expandHome(next.media.comfyDir);
+    // 旧版配置里的媒体字段直接丢弃，避免公开配置和界面继续显示旧路径。
+    delete next.media.comfyDir;
+    delete next.media.comfyUrl;
+    delete next.media.autoStart;
+    delete next.media.backend;
     if (typeof next.media.modelsDir === 'string' && next.media.modelsDir) next.media.modelsDir = expandHome(next.media.modelsDir);
   }
   if (next.gateway) {

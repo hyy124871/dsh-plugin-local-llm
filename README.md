@@ -8,9 +8,9 @@
 
 - **模型管理**：Qwen、Kimi、Spark、GLM-5.3、Llama、MiniCPM 等 GGUF 多源下载；支持本地文件导入、自选模型目录；厂商分组默认全部折叠，可一键展开/收起。
 - **局域网 API**：设置页新增「API 服务」，可开关、改端口、随机生成/查看 API Key，同时提供 OpenAI 与 Ollama 兼容接口；默认只在本机监听，开启后允许局域网设备调用。
-- **媒体模型**：Qwen-Image 2.1、Wan 2.2、MiniMax H3 及蒸馏/量化档，按 ComfyUI `models/` 目录下载落位；支持 ComfyUI 根目录接入与连接检测。
+- **媒体模型**：Qwen-Image 2.1、Wan 2.2、MiniMax H3 及蒸馏/量化档，下载到插件自己的 `media/models/<家族 id>/` 目录；支持自选媒体目录、占用统计和单条/批量记录清理。
 - **生成等待动画**：生图/生视频与本地试聊使用浅蓝色渐变占位卡，带百分比进度和流光动效。
-- **更多镜像**：下载源新增 AIFastHub，自动顺序为 `hf-mirror → AIFastHub → ModelScope → HF 官方`。
+- **更多镜像**：下载源新增 AIFastHub；文本自动顺序为 `hf-mirror → AIFastHub → ModelScope → HF 官方`，生图视频自动顺序为 `hf-mirror → AIFastHub → HF 官方`。
 - **硬件自适应**：按显存/内存自动决定 GPU 层数、上下文长度、线程数和 KV 缓存类型。Spark-X2.6 的滑动窗口结构按真实 KV 估算，1M 上下文在 16GB 机器上约占 3.9GB（q4_0）。
 - **稳定切换**：蓝绿启动新服务，健康后再回收旧进程；切换时等待在飞请求结束，避免 502；同模型健康检查 8 秒缓存，连续对话少一轮探测。
 - **下载记录**：下载页可删除单条记录或清空已完成记录，只清历史、不删已下载分片。
@@ -62,9 +62,9 @@ npm install github:hyy124871/dsh-plugin-local-llm
 ### 生图 / 生视频模型
 
 1. 设置 → 本地模型 → 媒体模型。
-2. 选择 ComfyUI 根目录，保存后会以 `<ComfyUI>/models` 作为媒体模型目录。
+2. 选择插件自己的媒体模型目录；留空时默认落在 `%USERPROFILE%\.dsh\local-llm\media\models`。
 3. 展开 Qwen / MiniMax 厂商，选择 Qwen-Image 2.1、Wan 2.2 或 H3 的量化/蒸馏档下载。
-4. 下载完成会落到 `diffusion_models / text_encoders / vae / loras` 等子目录；在 ComfyUI 打开对应模板执行。
+4. 下载完成会落到 `<媒体目录>/<家族 id>/<权重文件>`；插件不写入任何外部应用目录。
 
 ## 速度参考
 
@@ -89,7 +89,7 @@ scripts/      本地探针与自测
 
 ## 已知限制
 
-- **生图/生视频不在插件内推理**：插件负责下载权重并落到 ComfyUI `models/` 目录；实际出图/出片要在 ComfyUI 里打开对应模板执行。本机 MX250 2GB 只能下载/排队，Wan 14B、H3 级别需要 8GB+ 显存。
+- **生图/生视频不在插件内推理**：插件负责下载并管理本地权重，保存到自己的媒体目录；媒体生成接口尚未接入。本机 MX250 2GB 只能下载/排队，Wan 14B、H3 级别需要 8GB+ 显存。
 - **API 服务与内部网关分离**：内部网关固定 `127.0.0.1:18081` 给 Harness 用；对外 API 默认 `18082`，开启局域网后需要系统防火墙放行。
 - Kimi K2.6 官方为 1T 总参 / 32B 激活，没有 2.8B 版本；目录中的 `Kimi-VL A3B` 是 16B 总参 / 2.8B 激活，不是 K2.6。
 - Kimi-VL 目前只接文本部分，未接 mmproj 视觉投影。

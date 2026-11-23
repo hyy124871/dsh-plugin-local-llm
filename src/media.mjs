@@ -1,6 +1,6 @@
-// 生图/生视频模型下载与 ComfyUI 目录接入。
-// 文本模型走 llama.cpp；这里的权重只负责“下载 + 放到 ComfyUI/models 对应子目录”，
-// 不在插件内跑推理，避免把 30GB 级模型塞进 Electron 主进程。
+// 生图/生视频模型下载与本地媒体目录管理。
+// 文本模型走 llama.cpp；这里的权重由插件自己保存到 media/models，
+// 用户只需选择插件自己的媒体目录。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +12,6 @@ import { MEDIA_FAMILIES, findMediaFamily } from './media-catalog.mjs';
 
 const MEDIA_JOBS_FILE = path.join(DATA_DIR, 'media-downloads.json');
 const mediaJobs = new Map();
-let backendCache = { at: 0, url: '', value: null };
 
 function fmtBytes(n) {
   return formatBytes(n);
@@ -21,8 +20,7 @@ function fmtBytes(n) {
 function mediaRoot(cfg) {
   const custom = cfg.media?.modelsDir;
   if (custom) return path.resolve(expandHome(custom));
-  if (cfg.media?.comfyDir) return path.resolve(expandHome(cfg.media.comfyDir), 'models');
-  return path.join(DATA_DIR, 'media', 'comfy-models');
+  return path.join(DATA_DIR, 'media', 'models');
 }
 
 function jobKey(familyId) {
@@ -192,7 +190,7 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
   if (existed && (existed.status === 'running' || existed.status === 'resolving')) return publicMediaJob(existed);
 
   const root = mediaRoot(cfg);
-  const dir = root;
+  const dir = path.join(root, family.id);
   const id = family.id + '-' + Date.now().toString(36);
   const job = {
     id, key, familyId: family.id, name: family.name, status: 'resolving',
@@ -214,11 +212,11 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
         const files = allByRepo.get(comp.repo) || [];
         const hit = files.find((f) => f.path === comp.path) || files.find((f) => f.path.endsWith('/' + path.basename(comp.path)));
         const size = Number(hit?.size) || Math.round((Number(comp.gb) || 0) * 1073741824);
-        const dest = path.join(root, comp.target || 'checkpoints', comp.targetName || path.basename(comp.path));
+        const dest = path.join(dir, path.basename(comp.path));
         job.components.push({
           repo: comp.repo,
           path: comp.path,
-          target: comp.target || 'checkpoints',
+          target: family.id,
           dest,
           size,
           gb: Number(comp.gb) || Math.round((size / 1073741824) * 100) / 100,
@@ -234,6 +232,7 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
         throw new Error(`磁盘空间不够：这档约 ${fmtBytes(job.totalBytes)}，${root} 只剩 ${free}GB。可换目录或用 force=true 强下。`);
       }
       ensureDir(root);
+      ensureDir(dir);
       job.status = 'running';
       persistMediaJobs();
       for (let i = 0; i < job.components.length; i++) {
@@ -250,6 +249,7 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
         kind: family.kind,
         source: job.source,
         root,
+        dir,
         components: job.components.map((c) => ({
           repo: c.repo,
           path: c.path,
@@ -310,11 +310,12 @@ export function clearMediaJobs() {
 export function scanMedia(cfg) {
   const root = mediaRoot(cfg);
   return MEDIA_FAMILIES.map((f) => {
+    const dir = path.join(root, f.id);
     const missing = [];
     let bytes = 0;
     let present = 0;
     for (const comp of f.components) {
-      const dest = path.join(root, comp.target || 'checkpoints', comp.targetName || path.basename(comp.path));
+      const dest = path.join(dir, path.basename(comp.path));
       try {
         if (fs.existsSync(dest)) {
           const size = fs.statSync(dest).size;
@@ -333,34 +334,14 @@ export function scanMedia(cfg) {
       downloadedGB: Math.round((bytes / 1073741824) * 100) / 100,
       filesPresent: present,
       filesTotal: f.components.length,
-      dir: root,
+      dir,
     };
   });
-}
-
-export async function mediaBackendStatus(cfg) {
-  const base = (cfg.media?.comfyUrl || 'http://127.0.0.1:8188').replace(/\/+$/, '');
-  if (backendCache.value && backendCache.url === base && Date.now() - backendCache.at < 30000) return backendCache.value;
-  let value;
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1200);
-    const res = await fetch(base + '/system_stats', { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json().catch(() => ({}));
-    value = { running: true, url: base, device: data?.devices?.[0]?.name || '', error: '' };
-  } catch (e) {
-    value = { running: false, url: base, device: '', error: e.message };
-  }
-  backendCache = { at: Date.now(), url: base, value };
-  return value;
 }
 
 export function mediaPaths(cfg) {
   return {
     modelsDir: mediaRoot(cfg),
-    comfyDir: cfg.media?.comfyDir ? path.resolve(expandHome(cfg.media.comfyDir)) : '',
-    comfyUrl: cfg.media?.comfyUrl || 'http://127.0.0.1:8188',
+    layout: '每个家族一个子目录：<模型目录>/<家族 id>/<权重文件>',
   };
 }

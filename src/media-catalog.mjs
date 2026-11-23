@@ -1,4 +1,5 @@
-// 生图 / 生视频本地模型目录：按 ComfyUI 的目录结构组织，下载后可直接放进 models/。
+// 生图 / 生视频本地模型目录：由插件自己的媒体目录管理。
+// 每个家族下载到 <媒体目录>/<familyId>/，组件文件按原始文件名保存。
 // 这些权重体积远大于 GGUF 文本模型；本机 2GB 显存只能下载与排队，真正推理需要 8GB+ 显存。
 
 export const MEDIA_SOURCES = [
@@ -8,8 +9,6 @@ export const MEDIA_SOURCES = [
   { id: 'modelscope', label: 'ModelScope（魔搭）', base: 'https://modelscope.cn/models', hint: '阿里魔搭' },
   { id: 'hf', label: 'HuggingFace（官方）', base: 'https://huggingface.co', hint: '官方源，国内可能需要代理' },
 ];
-
-const COMFY = 'ComfyUI/models';
 
 function c(repo, path, target, gb, label, extra = {}) {
   return { repo, path, target, gb, label, ...extra };
@@ -32,8 +31,7 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Qwen-Image-2.1',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/Comfy-Org/Qwen-Image-2.1',
-    templateUrl: 'templates/image_qwen_image_2_1_t2i.json',
-    tags: ['2K 生图', '中文提示词', 'ComfyUI'],
+    tags: ['2K 生图', '中文提示词'],
     note: '千问原生 2K 生图，中文理解强。int8 档约 25GB，12GB 显存可跑；CPU 只适合排队。',
     components: [
       c('Comfy-Org/Qwen-Image-2.1', 'diffusion_models/qwen_image_2.1_int8_convrot.safetensors', 'diffusion_models', 6.76, '主模型 int8'),
@@ -57,8 +55,7 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Qwen-Image-2.1',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/Comfy-Org/Qwen-Image-2.1',
-    templateUrl: 'templates/image_qwen_image_2_1_turbo_t2i.json',
-    tags: ['8 步蒸馏', '低显存', 'ComfyUI'],
+    tags: ['8 步蒸馏', '低显存'],
     note: 'Qwen-Image 2.1 Turbo + 官方 turbo LoRA，约 8 步出图；比 25 步基线快约 3 倍，8GB 显存可尝试。',
     components: [
       c('Comfy-Org/Qwen-Image-2.1', 'diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors', 'diffusion_models', 6.76, 'Turbo 主模型'),
@@ -83,8 +80,7 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Qwen-Image-2.1',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/lightx2v/Qwen-Image-2.1-Lightning',
-    templateUrl: 'templates/image_qwen_image_2_1_turbo_t2i.json',
-    tags: ['Lightning 8 步', '蒸馏', 'ComfyUI'],
+    tags: ['Lightning 8 步', '蒸馏'],
     note: 'Lightning 8-step LoRA，6–8 步即可出图；与 Turbo 档二选一，体积更小。',
     components: [
       c('Comfy-Org/Qwen-Image-2.1', 'diffusion_models/qwen_image_2.1_int8_convrot.safetensors', 'diffusion_models', 6.76, '主模型 int8'),
@@ -111,8 +107,7 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
-    templateUrl: 'templates/video_wan2_2_5B_ti2v.json',
-    tags: ['5B 轻量', '文生/图生视频', 'ComfyUI'],
+    tags: ['5B 轻量', '文生/图生视频'],
     note: 'Wan 2.2 5B 是本地视频的入门档，约 17GB；8GB 显存可跑短片段，速度比 14B 快很多。',
     components: [
       c('Comfy-Org/Wan_2.2_ComfyUI_Repackaged', 'split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors', 'diffusion_models', 9.31, '主模型 fp16'),
@@ -135,7 +130,6 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
-    templateUrl: 'templates/video_wan2_2_14B_t2v.json',
     tags: ['14B', '4 步蒸馏', '高画质'],
     note: 'Wan 2.2 T2V 14B 双专家（高噪/低噪）配 lightx2v 4-step 蒸馏 LoRA；约 36GB，16GB 显存可跑 720p 短片。',
     components: [
@@ -162,9 +156,8 @@ export const MEDIA_FAMILIES = [
     repo: 'QuantStack/Wan2.2-I2V-A14B-GGUF',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF',
-    templateUrl: 'templates/video_wan2_2_14B_i2v.json',
     tags: ['GGUF Q4', '图生视频', '低显存蒸馏'],
-    note: 'Wan 2.2 I2V 的 GGUF Q4_K_M 双专家，比 fp8 再省约 7GB；需要 ComfyUI-GGUF 节点，10GB 显存可尝试。',
+    note: 'Wan 2.2 I2V 的 GGUF Q4_K_M 双专家，比 fp8 再省约 7GB；10GB 显存可尝试。',
     components: [
       c('QuantStack/Wan2.2-I2V-A14B-GGUF', 'HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf', 'unet', 9.65, '高噪 GGUF'),
       c('QuantStack/Wan2.2-I2V-A14B-GGUF', 'LowNoise/Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf', 'unet', 9.65, '低噪 GGUF'),
@@ -189,8 +182,7 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
     license: 'Apache-2.0',
     homepage: 'https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged',
-    templateUrl: 'templates/video_wan2_2_14B_animate.json',
-    tags: ['角色动画', '动作迁移', 'ComfyUI'],
+    tags: ['角色动画', '动作迁移'],
     note: 'Wan 2.2 Animate 把参考视频动作迁移到角色图，适合二创；int8 约 25GB，12GB 显存起步。',
     components: [
       c('Comfy-Org/Wan_2.2_ComfyUI_Repackaged', 'split_files/diffusion_models/wan2.2_animate_14B_int8_convrot.safetensors', 'diffusion_models', 17.15, 'Animate 主模型 int8'),
@@ -216,7 +208,6 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/MiniMax-H3',
     license: 'MiniMax H3 社区许可',
     homepage: 'https://huggingface.co/Comfy-Org/MiniMax-H3',
-    templateUrl: 'templates/video_minimax_h3_t2v.json',
     tags: ['H3', '原生音频', '剪枝 int8'],
     note: 'MiniMax H3 首尾帧/参考图生视频，带原生音频；剪枝 int8 约 37GB，12GB 显存可跑 768p 短片。',
     components: [
@@ -241,7 +232,6 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/MiniMax-H3',
     license: 'MiniMax H3 社区许可',
     homepage: 'https://huggingface.co/lightx2v/Minimax-h3-Turbo',
-    templateUrl: 'templates/video_minimax_h3_t2v.json',
     tags: ['8 步蒸馏', '低显存', '原生音频'],
     note: 'H3 Turbo 8-step + w6a8 剪枝，约 34GB；8GB 显存可跑低分辨率，速度比基线快约 4 倍。',
     components: [
@@ -267,7 +257,6 @@ export const MEDIA_FAMILIES = [
     repo: 'Comfy-Org/MiniMax-H3',
     license: 'MiniMax H3 社区许可',
     homepage: 'https://huggingface.co/Comfy-Org/MiniMax-H3',
-    templateUrl: 'templates/video_minimax_h3_r2v.json',
     tags: ['参考生视频', '4 步蒸馏', '角色一致'],
     note: 'H3 Ref2VA + ref2v turbo 4-step LoRA，约 39GB；适合角色一致性短片，12GB 显存起步。',
     components: [

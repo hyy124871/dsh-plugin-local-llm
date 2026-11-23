@@ -15,7 +15,7 @@ import { scanModels, startDownload, cancelDownload, removeModel, listJobs, remov
 import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength } from './runtime.mjs';
 import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs } from './gateway.mjs';
 import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey } from './api-service.mjs';
-import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaBackendStatus, mediaPaths } from './media.mjs';
+import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaPaths } from './media.mjs';
 import { MEDIA_FAMILIES, MEDIA_SOURCES } from './media-catalog.mjs';
 import { setHost as setHarnessHost, syncProvider, setDefaultModel, restoreDefaultModel, harnessStatus, resetDefaultIfMissing, currentDefaultModel, compactionDebug } from './harness.mjs';
 import { importPath, scanImported, removeImported } from './importer.mjs';
@@ -449,7 +449,6 @@ export async function snapshot(opts = {}) {
   const harness = harnessStatus();
   const jobs = listJobs();
   const mediaJobs = listMediaJobs();
-  const mediaBackend = await mediaBackendStatus(cfg);
   const media = scanMedia(cfg);
   const mediaPathsInfo = mediaPaths(cfg);
   const disk = {
@@ -487,11 +486,11 @@ export async function snapshot(opts = {}) {
     media: {
       ...cfg.media,
       ...mediaPathsInfo,
-      backend: mediaBackend,
       families: media,
       jobs: mediaJobs,
       totalFamilies: MEDIA_FAMILIES.length,
       installed: media.filter((m) => m.installed).length,
+      downloadedGB: Math.round(media.reduce((sum, m) => sum + (Number(m.downloadedGB) || 0), 0) * 100) / 100,
     },
     runtime: {
       ...runtime,
@@ -697,11 +696,6 @@ export async function action(body = {}) {
 
     case 'mediaScan':
       return { ok: true, families: scanMedia(cfg), paths: mediaPaths(cfg) };
-
-    case 'mediaBackend': {
-      const backend = await mediaBackendStatus(cfg);
-      return { ok: true, backend, paths: mediaPaths(cfg) };
-    }
 
     case 'mediaOpenFolder':
       return openFolder(mediaPaths(cfg).modelsDir);

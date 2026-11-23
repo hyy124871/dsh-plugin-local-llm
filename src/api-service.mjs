@@ -334,13 +334,13 @@ async function handle(req, res) {
     if (req.method === 'POST' && pathname === '/v1/images/generations') {
       return json(res, 503, {
         error: {
-          message: '生图模型尚未接入推理后端。请先在「媒体模型」页下载 Qwen-Image 2.1 / Wan / MiniMax H3 并配置 ComfyUI；本机模型服务只负责文本推理。',
+          message: '生图/生视频模型由插件的「媒体模型」页下载到本地目录；当前对外 API 只提供文本推理，媒体生成接口尚未接入。',
           type: 'media_backend_required',
         },
       }, cfg);
     }
     if (req.method === 'POST' && pathname === '/v1/videos/generations') {
-      return json(res, 503, { error: { message: '生视频模型需要 ComfyUI 后端；请先在「媒体模型」页完成部署。', type: 'media_backend_required' } }, cfg);
+      return json(res, 503, { error: { message: '生视频模型已由插件管理本地权重；当前对外 API 只提供文本推理，媒体生成接口尚未接入。', type: 'media_backend_required' } }, cfg);
     }
     if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/chat/completions' || pathname === '/v1/completions')) {
       return await proxy(req, res, cfg);
