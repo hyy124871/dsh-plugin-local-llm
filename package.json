@@ -50,6 +50,7 @@
     "smoke:api": "node scripts/smoke-api.mjs",
     "smoke:media": "node scripts/smoke-media.mjs",
     "smoke:media-layout": "node scripts/smoke-media-layout.mjs",
+    "test:client": "node scripts/test-client-compat.mjs",
     "probe": "node scripts/probe-snapshot.mjs",
     "probe:resolve": "node scripts/probe-resolve.mjs",
     "probe:runtime": "node scripts/probe-runtime.mjs"
