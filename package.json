@@ -1,9 +1,9 @@
 {
   "name": "dsh-plugin-local-llm",
-  "version": "1.0.0-preview",
-  "description": "DeepSeek Harness 本地模型插件：GGUF 下载与启停，OpenAI 兼容接入，零配置。",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness 本地模型插件：GGUF 下载与启停、llama.cpp 本地推理、OpenAI 兼容网关、图片与视频生成。",
   "icon": "./assets/icon.svg",
-  "displayName": "本地模型",
+  "displayName": "本地模型 · 1.0.0",
   "type": "module",
   "main": "src/index.mjs",
   "exports": {
@@ -16,6 +16,9 @@
     "./settings": "./src/settings.mjs",
     "./importer": "./src/importer.mjs",
     "./gateway": "./src/gateway.mjs",
+    "./api-service": "./src/api-service.mjs",
+    "./media": "./src/media.mjs",
+    "./media-catalog": "./src/media-catalog.mjs",
     "./harness": "./src/harness.mjs",
     "./catalog-update": "./src/catalog-update.mjs",
     "./self-update": "./src/self-update.mjs",
@@ -25,9 +28,11 @@
     "src/**",
     "lib/**",
     "assets/**",
+    "scripts/**",
     "cordis.patch.yml",
     "README.md",
-    "INSTALL.md"
+    "INSTALL.md",
+    "RELEASE_NOTES.md"
   ],
   "keywords": [
     "dsh-plugin",
@@ -43,6 +48,18 @@
   },
   "scripts": {
     "selftest": "node scripts/test-host.mjs",
+    "test:supply": "node scripts/test-supply.mjs",
+    "test:codegen": "node scripts/test-codegen.mjs",
+    "test:kv": "node scripts/test-kv.mjs",
+    "test:payload": "node scripts/test-payload.mjs",
+    "test:lang": "node scripts/test-lang.mjs",
+    "test:media": "node scripts/test-media.mjs",
+    "test:bridge": "node scripts/test-bridge.mjs",
+    "test:golden": "node scripts/golden.mjs",
+    "smoke:api": "node scripts/smoke-api.mjs",
+    "smoke:media": "node scripts/smoke-media.mjs",
+    "smoke:media-layout": "node scripts/smoke-media-layout.mjs",
+    "test:client": "node scripts/test-client-compat.mjs",
     "probe": "node scripts/probe-snapshot.mjs",
     "probe:resolve": "node scripts/probe-resolve.mjs",
     "probe:runtime": "node scripts/probe-runtime.mjs"
@@ -70,3 +87,4 @@
     }
   }
 }
+

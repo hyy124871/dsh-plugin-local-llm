@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, patchConfig, ensureDir, DATA_DIR } from './settings.mjs';
 import { recommendedContext, selectedContext } from './runtime.mjs';
+import { mediaModelList } from './media-engine.mjs';
 
 export const PROVIDER_ID = 'local-llm';
 export const CREDENTIAL_REF = 'LOCAL_LLM_API_KEY';
@@ -128,6 +129,25 @@ function topOutputLimit(models, fallback = 1024) {
   return Math.min(...models.map((m) => outputLimitFor(m.contextWindow || m.ctx || fallback)));
 }
 
+function mediaProviderModels(cfg) {
+  const out = [];
+  try {
+    const list = mediaModelList(cfg);
+    for (const m of list) {
+      out.push({
+        id: m.id,
+        name: m.name,
+        contextWindow: 32768,
+        maxTokens: 512,
+        // 图片模型走图生图；视频按架构区分：首帧/首尾帧/参考图才给 image 能力，
+        // 纯 T2V 只给 text，避免 Harness 允许附图后引擎再报“不支持”。
+        input: (m.inputMode && m.inputMode !== 'none' && m.inputMode !== 'reference-video') ? ['text', 'image'] : ['text'],
+      });
+    }
+  } catch { /* 媒体目录读不到时不影响文本模型 */ }
+  return out;
+}
+
 function providerModels(models, cfg) {
   const { ctx } = localLimits(cfg);
   return models
@@ -147,7 +167,8 @@ function providerModels(models, cfg) {
           high: 'high',
         },
       };
-    });
+    })
+    .concat(mediaProviderModels(cfg));
 }
 
 function buildProvider(models, cfg, baseURL) {
@@ -162,8 +183,8 @@ function buildProvider(models, cfg, baseURL) {
     defaultMaxTokens: maxTokens,
     models: providerModels(models, cfg),
     headers: { 'x-dsh-local-llm': '1' },
-    timeoutMs: Math.max(60000, (Number(cfg.runtime.timeoutSec) || 600) * 1000),
-    streamIdleTimeoutMs: Math.max(60000, (Number(cfg.runtime.timeoutSec) || 600) * 1000),
+    timeoutMs: Math.max(1800000, (Number(cfg.runtime.timeoutSec) || 600) * 1000),
+    streamIdleTimeoutMs: Math.max(1800000, (Number(cfg.runtime.timeoutSec) || 600) * 1000),
     retryPolicy: { mode: 'normal', maxRetries: 1 },
   };
 }
@@ -392,7 +413,8 @@ async function syncProviderInner(cfg, models, opts = {}) {
   if (!hasHost()) throw new Error('Harness 配置编辑服务还没就绪，稍后会自动重试');
   const baseURL = String(opts.baseURL || '').trim();
   if (!baseURL) throw new Error('本地网关还没启动，无法写 Harness 端点');
-  if (!models.length) {
+  const mediaModels = mediaProviderModels(cfg);
+  if (!models.length && !mediaModels.length) {
     // 没有本地模型时不要留下非空 models 的非法 provider，直接移除本地 provider。
     const entry = providerEntry();
     if (entry && currentProviderConfig().providers && currentProviderConfig().providers[PROVIDER_ID]) {
@@ -427,13 +449,14 @@ async function syncProviderInner(cfg, models, opts = {}) {
     h: localLimits(cfg).headroom,
     t: cfg.harness.reasoningEffort,
     m: modelsWithCtx.map((m) => [m.modelId, m.familyName, m.label, m.contextWindow]),
+    mm: mediaModels.map((m) => [m.id, m.name, m.input]),
   });
   if (!opts.force && cfg.harness.lastFingerprint === fingerprint) {
     // provider 没变时仍然补齐压缩策略，修复升级后旧 profile 只有 provider、没有 modelPolicies 的情况。
     try {
       const synced = await syncCompactionPolicy(cfg, modelsWithCtx);
       if (!synced || synced.skipped) throw new Error('压缩策略同步未完成，稍后重试');
-      return { ok: true, configured: true, models: modelsWithCtx.length, baseURL, unchanged: true, compaction: synced };
+      return { ok: true, configured: true, models: modelsWithCtx.length + mediaModels.length, baseURL, unchanged: true, compaction: synced };
     } catch (e) {
       logHarnessError('compaction-sync-unchanged', e);
       throw e;
@@ -459,7 +482,7 @@ async function syncProviderInner(cfg, models, opts = {}) {
     return { ...current, providers };
   });
   patchConfig({ harness: { lastFingerprint: fingerprint, lastSyncAt: new Date().toISOString(), lastError: '' } });
-  return { ok: true, configured: true, models: modelsWithCtx.length, baseURL, unchanged: false, compaction: compacted };
+  return { ok: true, configured: true, models: modelsWithCtx.length + mediaModels.length, baseURL, unchanged: false, compaction: compacted };
 }
 
 /**

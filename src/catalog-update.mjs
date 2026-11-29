@@ -4,7 +4,7 @@
 
 import fs from 'node:fs';
 import { FAMILIES } from './catalog.mjs';
-import { readCatalogCache, writeCatalogCache, patchConfig } from './settings.mjs';
+import { readCatalogCache, writeCatalogCache, patchConfig, loadConfig } from './settings.mjs';
 
 const AUTHOR_API = 'https://hf-mirror.com/api/models?author=unsloth&limit=100&sort=lastModified&direction=-1';
 const MODEL_API = 'https://hf-mirror.com/api/models';
@@ -105,6 +105,10 @@ function inferFamily(repo) {
 }
 
 export async function discoverCatalog({ force = false } = {}) {
+  const cfg = loadConfig();
+  if (cfg.supply && cfg.supply.offlineOnly === true) {
+    return { ok: false, skipped: true, offline: true, checked: 0, added: [], updated: [], totalCached: readCatalogCache().families.length };
+  }
   const cache = readCatalogCache();
   // 自动检查每天最多一次；手动「检查更新」始终强制。
   if (!force && cache.updatedAt && cache.families.length) {

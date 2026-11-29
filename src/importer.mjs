@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { expandHome, patchConfig } from './settings.mjs';
+import { capabilitiesFor } from './capabilities.mjs';
+import { modelContextLength } from './runtime.mjs';
 
 const SKIP = /(mmproj|imatrix|mtp[-_]|dspark|bf16|f16|fp16|fp32)/i;
 const SHARD = /^(.+?)-(\d{5})-of-(\d{5})\.gguf$/i;
@@ -152,7 +154,7 @@ export function scanImported(cfg) {
       if (fs.existsSync(item.path)) {
         const st = fs.statSync(item.path);
         if (st.isFile()) {
-          out.push({
+          const rec = {
             familyId: 'imported',
             familyName: '本地导入',
             quantId: item.id,
@@ -162,12 +164,15 @@ export function scanImported(cfg) {
             bytes: st.size,
             files: 1,
             firstGguf: item.path,
+            contextLength: modelContextLength(item.path),
             complete: true,
             source: 'imported',
             imported: true,
             modelId: 'local-' + item.id,
             path: item.path,
-          });
+          };
+          rec.capabilities = capabilitiesFor({ id: rec.quantId, name: rec.label }, {}, rec);
+          out.push(rec);
           continue;
         }
       }
@@ -177,7 +182,7 @@ export function scanImported(cfg) {
         if (files.length) {
           const bytes = files.reduce((s, f) => s + fs.statSync(f).size, 0);
           const first = files.slice().sort((a, b) => a.localeCompare(b))[0];
-          out.push({
+          const rec = {
             familyId: 'imported',
             familyName: '本地导入',
             quantId: item.id,
@@ -187,12 +192,15 @@ export function scanImported(cfg) {
             bytes,
             files: files.length,
             firstGguf: first,
+            contextLength: modelContextLength(first),
             complete: true,
             source: 'imported',
             imported: true,
             modelId: 'local-' + item.id,
             path: first,
-          });
+          };
+          rec.capabilities = capabilitiesFor({ id: rec.quantId, name: rec.label }, {}, rec);
+          out.push(rec);
         }
       }
     } catch {

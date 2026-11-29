@@ -36,8 +36,12 @@ function defaultModelsDir() {
   return path.join(os.homedir(), 'llama-models');
 }
 
+export function newApiKey(prefix = 'llm') {
+  return prefix + '-' + crypto.randomBytes(16).toString('hex');
+}
+
 function randomKey() {
-  return 'llm-' + crypto.randomBytes(16).toString('hex');
+  return newApiKey('llm');
 }
 
 export function defaults() {
@@ -79,12 +83,42 @@ export function defaults() {
       // 投机解码：Qwen3.8-2B 可用 Qwen3.5-0.8B 当草稿，但本机 4 核 CPU 实测
       // 8.9 → 8.5 tok/s，收益为负；默认关闭，只保留手动开关。
       speculative: false,
+      // off | draft-simple | ngram-mod | auto；auto 跟随 speculative 开关。
+      // 没有这一项时，旧版只挂草稿模型不挂 --spec-type，实际不会解码。
+      specType: 'auto',
+      // ngram-mod 的阈值；默认值 48/64/24 对短对话基本不命中，这里调低让重复前缀也能出草稿。
+      ngramMin: 16,
+      ngramMax: 32,
+      ngramMatch: 12,
       draftModel: '',
       draftMax: 8,
       draftMin: 2,
       warmup: true,
       reasoningEffort: 'default',
       timeoutSec: 600,
+      // GPU 初始化 OOM 时自动退回 CPU；不会把整个模型切换卡死。
+      autoCpuFallback: true,
+    },
+    apiService: {
+      // 给局域网里的手机 / 另一台电脑用；默认关闭，需要手动开启。
+      enabled: false,
+      allowLan: true,
+      port: 18082,
+      actualPort: 0,
+      requireKey: true,
+      apiKey: newApiKey('api'),
+      cors: '*',
+      lastError: '',
+    },
+    media: {
+      // 生图/生视频权重由插件自己管理：默认落在数据目录 media/models。
+      enabled: true,
+      modelsDir: '',
+      // 可选的 ffmpeg 绝对路径；为空时自动从 PATH / media/runtime/ffmpeg 查找。
+      ffmpegPath: '',
+      // 可选：固定 ffmpeg 包的 sha256；为空时只校验下载完整性（解压后能找到 ffmpeg.exe）。
+      ffmpegSha256: '',
+      lastError: '',
     },
     gateway: {
       enabled: true,
@@ -96,14 +130,36 @@ export function defaults() {
       leanThresholdChars: 18000,
       maxSystemChars: 1500,
       maxConversationChars: 3000,
-      // 输出上限：普通请求 8192，精简/压缩请求 2048；
-      // 长 HTML 不再被旧的 4096/1024 一刀切截断。
+      // 是否把模型生成的 reasoning_content 原样透传给 Harness，显示“思考”折叠块。
+      showThinking: true,
+      // 思考预算：给 reasoning 留多少 token；超过后强制收束，避免正文被思考吃空。
+      thinkingBudget: 512,
+      // 输出上限：普通请求 32768，精简/压缩请求 4096（字段实际值如下）。
+      // 实际生效值以字段为准，注释只说明量级；网关还会按上下文和已用 token 再收紧。
       maxOutputTokens: 32768,
       leanMaxOutputTokens: 4096,
+      // 本地单卡串行推理；多个请求同时打进来只会互相抢 KV/显存。排队而不是并发。
+      maxConcurrent: 1,
+      queueTimeoutMs: 30000,
+      // 小模型没有原生 tool_calls 时，允许 Harness 用文本工具桥；插件只提供
+      // 紧凑目录和严格解析，工具执行仍由 Harness 完成。
+      toolBridge: true,
+      toolBridgeMaxChars: 3200,
+      // 上下文超过预算时主动压缩；不是等 llama.cpp 报 CTX_OVERFLOW。
+      autoCompact: true,
+      compactionReserveTokens: 512,
+      // 结构化输出由 Harness 提供 schema；插件只做透传和失败重试一次。
+      structuredRetry: true,
+    },
+    supply: {
+      // auto：按显存/内存自动选档；quality/balanced/lean 为手动覆盖。
+      profile: 'auto',
+      maxVramGB: 0,
+      offlineOnly: false,
+      allowCpuFallback: true,
     },
     harness: {
-      autoConnect: true,
-      providerId: 'local-llm',
+      autoConnect: true,      providerId: 'local-llm',
       reasoningEffort: 'medium',
       lastFingerprint: '',
       lastSyncAt: '',
@@ -150,6 +206,17 @@ export function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     const merged = merge(d, raw);
     if (!merged.apiKey) merged.apiKey = randomKey();
+    if (!isObject(merged.apiService)) merged.apiService = d.apiService;
+    if (!merged.apiService.apiKey) {
+      merged.apiService.apiKey = newApiKey('api');
+      writeConfig(merged);
+    }
+    if (!isObject(merged.media)) merged.media = d.media;
+    // 旧配置的媒体路径/地址不再使用；只在内存里清掉，下一次写配置时自然消失。
+    delete merged.media.comfyDir;
+    delete merged.media.comfyUrl;
+    delete merged.media.autoStart;
+    delete merged.media.backend;
     if (!Array.isArray(merged.importedModels)) merged.importedModels = [];
     if (!Array.isArray(merged.extraModelDirs)) merged.extraModelDirs = [];
     if (!isObject(merged.placements)) merged.placements = {};
@@ -191,11 +258,42 @@ export function patchConfig(patch) {
     if (!['auto', 'f16', 'q8_0', 'q4_0'].includes(next.runtime.kvCache)) next.runtime.kvCache = 'auto';
     if (!isObject(next.runtime.modelContexts)) next.runtime.modelContexts = {};
     if (!['default', 'off', 'low', 'medium', 'high'].includes(next.runtime.reasoningEffort)) next.runtime.reasoningEffort = 'default';
+    if (typeof next.runtime.autoCpuFallback !== 'boolean') next.runtime.autoCpuFallback = true;
+  }
+  if (next.apiService) {
+    next.apiService.port = clampInt(next.apiService.port, 1024, 65535, 18082);
+    next.apiService.allowLan = Boolean(next.apiService.allowLan);
+    next.apiService.requireKey = next.apiService.requireKey !== false;
+    if (!next.apiService.apiKey) next.apiService.apiKey = newApiKey('api');
+    if (typeof next.apiService.cors !== 'string' || !next.apiService.cors.trim()) next.apiService.cors = '*';
+  }
+  if (next.media) {
+    // 旧版配置里的媒体字段直接丢弃，避免公开配置和界面继续显示旧路径。
+    delete next.media.comfyDir;
+    delete next.media.comfyUrl;
+    delete next.media.autoStart;
+    delete next.media.backend;
+    if (typeof next.media.modelsDir === 'string' && next.media.modelsDir) next.media.modelsDir = expandHome(next.media.modelsDir);
   }
   if (next.gateway) {
     next.gateway.port = clampInt(next.gateway.port, 1024, 65535, 18081);
+    if (typeof next.gateway.showThinking !== 'boolean') next.gateway.showThinking = true;
+    next.gateway.thinkingBudget = clampInt(next.gateway.thinkingBudget, 128, 4096, 512);
     next.gateway.maxOutputTokens = clampInt(next.gateway.maxOutputTokens, 1024, 32768, 32768);
     next.gateway.leanMaxOutputTokens = clampInt(next.gateway.leanMaxOutputTokens, 512, 16384, 4096);
+    next.gateway.maxConcurrent = clampInt(next.gateway.maxConcurrent, 1, 8, 1);
+    next.gateway.queueTimeoutMs = clampInt(next.gateway.queueTimeoutMs, 3000, 120000, 30000);
+    if (typeof next.gateway.toolBridge !== 'boolean') next.gateway.toolBridge = true;
+    next.gateway.toolBridgeMaxChars = clampInt(next.gateway.toolBridgeMaxChars, 800, 16000, 3200);
+    if (typeof next.gateway.autoCompact !== 'boolean') next.gateway.autoCompact = true;
+    next.gateway.compactionReserveTokens = clampInt(next.gateway.compactionReserveTokens, 128, 4096, 512);
+    if (typeof next.gateway.structuredRetry !== 'boolean') next.gateway.structuredRetry = true;
+  }
+  if (next.supply) {
+    if (!['auto', 'quality', 'balanced', 'lean'].includes(next.supply.profile)) next.supply.profile = 'auto';
+    next.supply.maxVramGB = clampInt(next.supply.maxVramGB, 0, 256, 0);
+    if (typeof next.supply.offlineOnly !== 'boolean') next.supply.offlineOnly = false;
+    if (typeof next.supply.allowCpuFallback !== 'boolean') next.supply.allowCpuFallback = true;
   }
   if (next.harness && !['off', 'low', 'medium', 'high'].includes(next.harness.reasoningEffort)) next.harness.reasoningEffort = 'medium';
   if (typeof next.modelsDir === 'string') next.modelsDir = expandHome(next.modelsDir);
@@ -238,11 +336,17 @@ export function mask(v) {
 
 /** 给前端的配置视图（密钥掩码）。 */
 export function publicConfig(cfg) {
+  const api = cfg.apiService || {};
   return {
     ...cfg,
     apiKeyMasked: mask(cfg.apiKey),
     hfTokenMasked: mask(cfg.hfToken),
     hfToken: cfg.hfToken ? mask(cfg.hfToken) : '',
+    apiService: {
+      ...api,
+      apiKey: mask(api.apiKey),
+      apiKeyMasked: mask(api.apiKey),
+    },
   };
 }
 

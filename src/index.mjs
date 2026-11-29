@@ -10,9 +10,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { DATA_DIR, ensureDir, loadConfig } from './settings.mjs';
-import { snapshot, action, boot, VERSION, setContext, setHostContext, startModelWatcher } from './service.mjs';
+import { snapshot, mediaSnapshot, action, boot, VERSION, setContext, setHostContext, startModelWatcher } from './service.mjs';
 import { stopGateway } from './gateway.mjs';
+import { stopApiService } from './api-service.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
+import { mediaOutputPath, mediaOutputMime, generateMedia } from './media-engine.mjs';
 
 export const name = 'dsh-plugin-local-llm';
 export const inject = ['tools'];
@@ -142,19 +144,23 @@ function localLlmTool() {
   return defineTool({
     name: 'local_llm',
     description:
-      '管理本机 llama.cpp 本地大模型：检测硬件、按显存/内存推荐 GGUF 量化档，从 hf-mirror/魔搭/HF 官方下载，导入本地 GGUF 文件或文件夹，启停 llama-server，把本地模型自动接入 Harness 官方模型下拉，并可直接用本地模型对话。action=status/recommend/list/download/import/start/stop/restart/chat/refresh/harness/default/gateway/runtime。',
+      '管理本机 llama.cpp 本地大模型：检测硬件、按显存/内存推荐 GGUF 量化档，从 hf-mirror/魔搭/HF 官方下载，导入本地 GGUF 文件或文件夹，启停 llama-server，把本地模型自动接入 Harness 官方模型下拉，并可直接用本地模型对话；也能用插件自带引擎生图/生视频。action=status/recommend/list/download/import/start/stop/restart/chat/media_image/media_video/refresh/harness/default/gateway/runtime。',
     parameters: {
       action: {
         type: 'string',
-        enum: ['status', 'recommend', 'list', 'download', 'import', 'start', 'stop', 'restart', 'chat', 'refresh', 'harness', 'default', 'gateway', 'runtime', 'remove'],
+        enum: ['status', 'recommend', 'list', 'download', 'import', 'start', 'stop', 'restart', 'chat', 'media_image', 'media_video', 'refresh', 'harness', 'default', 'gateway', 'runtime', 'remove'],
         required: true,
-        description: 'status=现状；recommend=推荐；list=模型目录；download=下载；import=导入本地文件/文件夹；start/stop/restart=启停；chat=本地对话；refresh=在线更新模型库；harness=同步到官方模型下拉；default=设为默认模型；gateway=重启本地网关；runtime=下载 llama.cpp 运行时；remove=删除模型',
+        description: 'status=现状；recommend=推荐；list=模型目录；download=下载；import=导入本地文件/文件夹；start/stop/restart=启停；chat=本地对话；media_image/media_video=用插件自带引擎生图/生视频；refresh=在线更新模型库；harness=同步到官方模型下拉；default=设为默认模型；gateway=重启本地网关；runtime=下载 llama.cpp 运行时；remove=删除模型',
       },
       family_id: { type: 'string', description: '模型 id，如 qwen3.5-9b / qwen3.5-27b / deepseek-v4-pro' },
       quant_id: { type: 'string', description: '量化档 id，如 UD-IQ3_XXS / Q4_K_M' },
       model_id: { type: 'string', description: '已下载/导入模型的 stable id，可在 list 或 status 结果里看到' },
       path: { type: 'string', description: 'import 时的本地 .gguf 文件或文件夹绝对路径；start 时也可直接指定' },
-      prompt: { type: 'string', description: 'chat 时的用户输入' },
+      prompt: { type: 'string', description: 'chat 时的用户输入；media_image/media_video 时的画面描述' },
+      width: { type: 'number', description: 'media 生成宽度，默认图片 512 / 视频 384' },
+      height: { type: 'number', description: 'media 生成高度，默认图片 512 / 视频 384' },
+      steps: { type: 'number', description: 'media 采样步数，默认图片 4 / 视频 12' },
+      frames: { type: 'number', description: 'media_video 帧数，默认 16' },
       system: { type: 'string', description: 'chat 时的系统提示，可选' },
       max_tokens: { type: 'number', description: 'chat 最大输出 token，默认 512' },
       source: { type: 'string', enum: ['auto', 'hf-mirror', 'hf', 'modelscope'], description: '下载源，默认按设置' },
@@ -249,6 +255,24 @@ function localLlmTool() {
         messages.push({ role: 'user', content: prompt });
         const r = await action({ action: 'chat', messages, maxTokens: args.max_tokens || 512, reasoningEffort: args.effort, start: true, familyId: args.family_id, quantId: args.quant_id, modelId: args.model_id });
         return out(`${r.text || '(空回复)'}`, { model: r.model, usage: r.usage, reasoning: r.reasoning });
+      }
+      if (a === 'media_image' || a === 'media_video') {
+        const prompt = String(args.prompt || '').trim();
+        if (!prompt) return out('生图/生视频需要 prompt。');
+        const mode = a === 'media_video' ? 'video' : 'image';
+        const r = await generateMedia(loadConfig(), {
+          mode, prompt,
+          width: args.width, height: args.height,
+          steps: args.steps, frames: args.frames,
+        });
+        const label = mode === 'video' ? '视频' : '图片';
+        const preview = mode === 'video'
+          ? `下载/播放：${r.url}`
+          : `![生成的图片](${r.url})`;
+        return out(`已生成${label}：${r.name}（${Math.round((r.elapsedMs || 0) / 1000)} 秒，seed ${r.seed}）\n${preview}`, {
+          mode: r.mode, name: r.name, url: r.url, elapsedMs: r.elapsedMs, seed: r.seed,
+          width: r.width, height: r.height, frames: r.frames, steps: r.steps,
+        });
       }
       if (a === 'refresh') {
         const r = await action({ action: 'refreshCatalog', force: true });
@@ -375,6 +399,7 @@ export function apply(ctx, config = {}) {
 
   try {
     ctx.effect(() => () => stopGateway(), 'local-llm: gateway');
+    ctx.effect(() => () => stopApiService(), 'local-llm: api-service');
   } catch {
     /* older hosts */
   }
@@ -384,6 +409,53 @@ export function apply(ctx, config = {}) {
     ctx.inject(['webServer'], (webCtx) => {
       const dispose = webCtx.webServer.register({
         kind: 'exact',
+        path: '/api/local-llm/media-output',
+        handler: async (req, res) => {
+          try {
+            const u = new URL(req.url || '/', 'http://127.0.0.1');
+            const p = mediaOutputPath(u.searchParams.get('name') || '');
+            if (!p) {
+              res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+              return res.end('not found');
+            }
+            const stat = fs.statSync(p);
+            const type = mediaOutputMime(p);
+            const range = String(req.headers.range || '');
+            if (range) {
+              const m = /bytes=(\d*)-(\d*)/.exec(range);
+              if (m) {
+                const start = Math.max(0, Number(m[1]) || 0);
+                const end = m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+                res.writeHead(206, {
+                  'content-type': type,
+                  'content-length': end - start + 1,
+                  'content-range': 'bytes ' + start + '-' + end + '/' + stat.size,
+                  'accept-ranges': 'bytes',
+                  'cache-control': 'public, max-age=86400',
+                });
+                return fs.createReadStream(p, { start, end }).pipe(res);
+              }
+            }
+            res.writeHead(200, {
+              'content-type': type,
+              'content-length': stat.size,
+              'accept-ranges': 'bytes',
+              'cache-control': 'public, max-age=86400',
+            });
+            return fs.createReadStream(p).pipe(res);
+          } catch (e) {
+            res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+            return res.end('error: ' + e.message);
+          }
+        },
+      });
+      try {
+        ctx.effect(() => dispose, 'local-llm: media-output');
+      } catch {
+        /* ignore */
+      }
+      const disposeCfg = webCtx.webServer.register({
+        kind: 'exact',
         path: '/api/local-llm/config',
         handler: async (req, res) => {
           const send = (code, obj) => {
@@ -392,6 +464,11 @@ export function apply(ctx, config = {}) {
           };
           try {
             if (req.method === 'GET') {
+              let scope = '';
+              try { scope = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('scope') || ''; } catch { /* ignore */ }
+              // 对话里的媒体状态卡只需要 engine/job，不必每次扫描全部模型和硬件；
+              // 轻量通道让 1.5 秒轮询几乎不占 CPU，也避免设置页跟着卡顿。
+              if (scope === 'media') return send(200, mediaSnapshot());
               const s = await snapshot();
               return send(200, s);
             }
@@ -410,7 +487,7 @@ export function apply(ctx, config = {}) {
         },
       });
       try {
-        ctx.effect(() => dispose, 'local-llm: webServer');
+        ctx.effect(() => disposeCfg, 'local-llm: webServer');
       } catch {
         /* ignore */
       }

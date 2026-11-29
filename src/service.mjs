@@ -11,15 +11,20 @@ import {
 } from './settings.mjs';
 import { allFamilies, evaluate, describe, findFamily } from './catalog.mjs';
 import { detect, diskFree } from './hardware.mjs';
-import { scanModels, startDownload, cancelDownload, removeModel, listJobs, SOURCES, freeGB, formatBytes } from './download.mjs';
-import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength } from './runtime.mjs';
+import { scanModels, startDownload, cancelDownload, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, SOURCES, freeGB, formatBytes } from './download.mjs';
+import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength, readModelMeta } from './runtime.mjs';
 import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs } from './gateway.mjs';
+import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey } from './api-service.mjs';
+import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaPaths } from './media.mjs';
+import { mediaEngineStatus, ensureMediaRuntime, ensureFfmpeg, generateMedia } from './media-engine.mjs';
+import { MEDIA_FAMILIES, MEDIA_SOURCES } from './media-catalog.mjs';
 import { setHost as setHarnessHost, syncProvider, setDefaultModel, restoreDefaultModel, harnessStatus, resetDefaultIfMissing, currentDefaultModel, compactionDebug } from './harness.mjs';
 import { importPath, scanImported, removeImported } from './importer.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
 import { checkPluginUpdate, pluginUpdateStatus, applyPluginUpdate, setPluginUpdateUrl } from './self-update.mjs';
+import { profilePlan } from './supply.mjs';
 
-const VERSION = '1.0.0-preview';
+const VERSION = '1.0.0';
 let rootCtx = null;
 let booted = false;
 let bootError = null;
@@ -393,6 +398,7 @@ export async function boot() {
   try {
     await adoptServer(cfg);
     await startGateway(cfg);
+    await startApiService(cfg);
     setSwitchHandler(handleGatewaySwitch);
     startModelWatcher();
     // 给 Harness provider 的端点用网关真实端口，随后异步同步一次。
@@ -425,11 +431,23 @@ export async function boot() {
           .catch(() => {});
       }, 1500);
     }
-    return { ok: true, gateway: gatewayStatus(), server: serverStatus() };
+    return { ok: true, gateway: gatewayStatus(), apiService: apiServiceStatus(), server: serverStatus() };
   } catch (e) {
     bootError = e.message;
     return { ok: false, error: e.message };
   }
+}
+
+export function mediaSnapshot() {
+  const cfg = loadConfig();
+  return {
+    ok: true,
+    at: new Date().toISOString(),
+    media: {
+      engine: mediaEngineStatus(cfg),
+      jobs: listMediaJobs(),
+    },
+  };
 }
 
 export async function snapshot(opts = {}) {
@@ -441,8 +459,12 @@ export async function snapshot(opts = {}) {
   const runtime = detectRuntime(cfg, Boolean(opts.forceRuntime));
   const server = serverStatus();
   const gateway = gatewayStatus();
+  const apiService = apiServiceStatus();
   const harness = harnessStatus();
   const jobs = listJobs();
+  const mediaJobs = listMediaJobs();
+  const media = scanMedia(cfg);
+  const mediaPathsInfo = mediaPaths(cfg);
   const disk = {
     modelsDir: cfg.modelsDir,
     freeGB: freeGB(cfg.modelsDir),
@@ -451,6 +473,23 @@ export async function snapshot(opts = {}) {
   };
   // 下载完成/导入完成后，模型列表会变化；这里用 1.5s 节流把变化同步给 Harness。
   bgSync().catch(() => {});
+  // 供给层视图：当前模型的三档显存/上下文方案，供设置页和排障使用。
+  let activeModelId = '';
+  try { activeModelId = String(currentDefaultModel()?.model || ''); } catch { /* host 未注入 */ }
+  const supplyModel = models.find((m) => m.modelId === activeModelId || m.quantId === activeModelId) || models[0] || null;
+  const caps = supplyModel?.capabilities || {};
+  let supplyMeta = null;
+  try {
+    if (supplyModel?.firstGguf) supplyMeta = readModelMeta(supplyModel.firstGguf);
+  } catch { supplyMeta = null; }
+  const supplyPlan = profilePlan({
+    modelGB: Number(supplyModel?.gb) || 0,
+    paramsB: Number(caps.paramsB) || 0,
+    ctx: Number(server.ctx) || Number(caps.contextLength) || 8192,
+    vramGB: Number(hw?.vramGB) || 0,
+    ramGB: Number(hw?.ramGB) || 0,
+    meta: supplyMeta,
+  });
   return {
     ok: true,
     version: VERSION,
@@ -473,6 +512,18 @@ export async function snapshot(opts = {}) {
     jobs,
     server,
     sources: SOURCES,
+    mediaSources: MEDIA_SOURCES,
+    apiService,
+    media: {
+      ...cfg.media,
+      ...mediaPathsInfo,
+      families: media,
+      jobs: mediaJobs,
+      totalFamilies: MEDIA_FAMILIES.length,
+      installed: media.filter((m) => m.installed).length,
+      downloadedGB: Math.round(media.reduce((sum, m) => sum + (Number(m.downloadedGB) || 0), 0) * 100) / 100,
+      engine: mediaEngineStatus(cfg),
+    },
     runtime: {
       ...runtime,
       job: runtimeJobInfo(),
@@ -480,6 +531,16 @@ export async function snapshot(opts = {}) {
       versionLabel: runtime.version || runtime.build || '',
     },
     gateway,
+    supply: {
+      ...cfg.supply,
+      activeModel: supplyModel ? {
+        modelId: supplyModel.modelId,
+        name: `${supplyModel.familyName || ''} ${supplyModel.label || ''}`.trim(),
+        gb: Number(supplyModel.gb) || 0,
+        capabilities: caps,
+      } : null,
+      ...supplyPlan,
+    },
     harness,
     catalog: {
       updatedAt: cache.updatedAt,
@@ -588,7 +649,7 @@ async function pickDirectory() {
 
 const SAFE_PATCH_KEYS = new Set([
   'modelsDir', 'extraModelDirs', 'source', 'hfToken', 'download', 'runtime', 'gateway', 'harness',
-  'apiKey', 'customModels', 'importedModels', 'placements', 'enabled',
+  'apiKey', 'apiService', 'media', 'customModels', 'importedModels', 'placements', 'enabled', 'supply',
 ]);
 
 function sanitizePatch(body) {
@@ -597,6 +658,12 @@ function sanitizePatch(body) {
     if (SAFE_PATCH_KEYS.has(k)) patch[k] = v;
   }
   return patch;
+}
+
+function assertOnline(cfg, actionLabel) {
+  if (cfg.supply && cfg.supply.offlineOnly === true) {
+    throw new Error('纯本地模式已开启：已禁止' + actionLabel + '，请先在「性能与资源」关闭纯本地模式。');
+  }
 }
 
 export async function action(body = {}) {
@@ -612,9 +679,11 @@ export async function action(body = {}) {
       return { ok: true, ...pluginUpdateStatus(VERSION) };
 
     case 'pluginUpdateCheck':
+      assertOnline(cfg, '联网检查插件更新');
       return { ok: true, ...(await checkPluginUpdate(VERSION, { force: true })) };
 
     case 'pluginUpdateApply': {
+      assertOnline(cfg, '联网下载插件更新');
       const result = await applyPluginUpdate(VERSION);
       return { ok: true, ...result };
     }
@@ -628,9 +697,34 @@ export async function action(body = {}) {
       const patch = sanitizePatch(body.patch || {});
       if (!Object.keys(patch).length) throw new Error('没有可写入的字段');
       const next = patchConfig(patch);
+      if ('apiService' in patch) await restartApiService(next);
       // 路径/上下文变化后 provider 的 model 列表要跟着更新。
       setTimeout(() => { bgSync().catch(() => {}); }, 400);
-      return { ok: true, config: publicConfig(next) };
+      return { ok: true, config: publicConfig(next), apiService: apiServiceStatus() };
+    }
+
+    case 'setSupplyProfile': {
+      const profile = String(body.profile || '').trim();
+      if (!['auto', 'quality', 'balanced', 'lean'].includes(profile)) throw new Error('未知供给方案：' + profile);
+      const next = patchConfig({ supply: { profile } });
+      let current = serverStatus();
+      if (current.status !== 'running') current = (await adoptServer(next).catch(() => null)) || current;
+      let restarted = false;
+      if (current.status === 'running' && current.modelPath) {
+        const models = scanModels(next, allFamilies(next.customModels, readCatalogCache().families));
+        const rec = models.find((m) => m.modelId === current.modelId || (m.firstGguf || '').toLowerCase() === String(current.modelPath).toLowerCase());
+        if (rec) {
+          await restartServer(next, {
+            path: rec.firstGguf,
+            name: `${rec.familyName} ${rec.label}`.trim(),
+            modelId: rec.modelId,
+            familyId: rec.familyId,
+            quantId: rec.quantId,
+          }, { alias: rec.modelId, timeoutSec: Number(next.runtime.timeoutSec) || 600 });
+          restarted = true;
+        }
+      }
+      return { ok: true, profile, restarted, config: publicConfig(next) };
     }
 
     case 'detect':
@@ -643,6 +737,7 @@ export async function action(body = {}) {
     }
 
     case 'download': {
+      assertOnline(cfg, '联网下载模型');
       const { family, quant } = describe(body.familyId, body.quantId, cfg.customModels, readCatalogCache().families);
       const job = await startDownload(cfg, family, quant, { dir: body.dir, source: body.source, force: Boolean(body.force) });
       return { ok: true, job, jobs: listJobs() };
@@ -650,6 +745,67 @@ export async function action(body = {}) {
 
     case 'cancel':
       return { ok: true, job: cancelDownload(body.familyId, body.quantId) };
+
+    case 'removeDlRecord':
+      return { ok: true, ...removeDownloadJob(body.familyId, body.quantId), jobs: listJobs() };
+
+    case 'clearDlRecords':
+      return { ok: true, ...clearFinishedJobs(), jobs: listJobs() };
+
+    case 'mediaDownload': {
+      assertOnline(cfg, '联网下载图片/视频模型');
+      const job = await startMediaDownload(cfg, body.familyId, {
+        source: body.source,
+        force: Boolean(body.force),
+      });
+      // 媒体权重下载完后，把虚拟的「本地生图 / 本地视频」模型同步进 Harness 下拉。
+      const waitAndSync = () => {
+        const jobs = listMediaJobs();
+        if (jobs.some((j) => j && (j.status === 'running' || j.status === 'resolving'))) {
+          setTimeout(waitAndSync, 12000);
+          return;
+        }
+        bgSync().catch(() => {});
+      };
+      setTimeout(waitAndSync, 12000);
+      return { ok: true, job, jobs: listMediaJobs() };
+    }
+
+    case 'mediaCancel':
+      return { ok: true, job: cancelMediaDownload(body.familyId), jobs: listMediaJobs() };
+
+    case 'mediaRemoveRecord':
+      return { ok: true, ...removeMediaJob(body.familyId), jobs: listMediaJobs() };
+
+    case 'mediaClearRecords':
+      return { ok: true, ...clearMediaJobs(), jobs: listMediaJobs() };
+
+    case 'mediaScan':
+      return { ok: true, families: scanMedia(cfg), paths: mediaPaths(cfg) };
+
+    case 'mediaOpenFolder':
+      return openFolder(mediaPaths(cfg).modelsDir);
+
+    case 'mediaEngineEnsure': {
+      const exe = await ensureMediaRuntime();
+      bgSync().catch(() => {});
+      return { ok: true, engine: mediaEngineStatus(cfg), exe };
+    }
+
+    case 'mediaFfmpegEnsure': {
+      assertOnline(cfg, '下载 ffmpeg');
+      const exe = await ensureFfmpeg(cfg);
+      return { ok: true, engine: mediaEngineStatus(cfg), exe };
+    }
+
+    case 'mediaGenerate': {
+      const result = await generateMedia(cfg, body);
+      bgSync().catch(() => {});
+      return { ok: true, ...result, engine: mediaEngineStatus(cfg) };
+    }
+
+    case 'mediaOpenOutputs':
+      return openFolder(mediaEngineStatus(cfg).outputDir);
 
     case 'remove': {
       let familyId = body.familyId;
@@ -812,6 +968,7 @@ export async function action(body = {}) {
     }
 
     case 'runtimeDownload': {
+      assertOnline(cfg, '联网下载 llama.cpp 运行时');
       const backend = body.backend || cfg.runtime.backend || 'cpu';
       const job = await downloadRuntime(loadConfig(), backend === 'auto' ? 'cpu' : backend);
       return { ok: true, job };
@@ -865,6 +1022,7 @@ export async function action(body = {}) {
     }
 
     case 'refreshCatalog': {
+      assertOnline(cfg, '联网刷新模型目录');
       const result = await discoverCatalog({ force: Boolean(body.force) });
       return { ok: true, ...result, catalog: { updatedAt: result.updatedAt, discoveredCount: result.totalCached } };
     }
@@ -900,6 +1058,32 @@ export async function action(body = {}) {
       return { ok: true, gateway: gatewayStatus() };
     }
 
+    case 'apiServiceStart': {
+      patchConfig({ apiService: { enabled: true, lastError: '' } });
+      const st = await restartApiService(loadConfig());
+      return { ok: true, apiService: st };
+    }
+
+    case 'apiServiceStop': {
+      patchConfig({ apiService: { enabled: false } });
+      stopApiService();
+      return { ok: true, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceRestart': {
+      const st = await restartApiService(loadConfig());
+      return { ok: true, apiService: st };
+    }
+
+    case 'apiServiceKey':
+      return { ok: true, key: apiServiceKey() };
+
+    case 'apiServiceNewKey': {
+      const key = newApiServiceKey();
+      await restartApiService(loadConfig());
+      return { ok: true, key, apiService: apiServiceStatus() };
+    }
+
     case 'serverLogs':
       return { ok: true, logs: serverStatus().logTail || [], logFile: serverStatus().logFile || '' };
 
@@ -915,6 +1099,7 @@ export { VERSION };
 
 // 模块加载即开始监听；boot() 可能因为已有实例/HMR 不再执行，不能只依赖 boot。
 startModelWatcher();
+
 
 
 
