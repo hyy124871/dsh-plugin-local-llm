@@ -52,15 +52,41 @@ function versionParts(v) {
   return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] || '' };
 }
 
-function newerVersion(candidate, current) {
+function comparePre(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1; // 1.0.0 > 1.0.0-internal
+  if (!b) return -1; // 1.0.0-internal < 1.0.0
+  const pa = String(a).split('.');
+  const pb = String(b).split('.');
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const x = pa[i];
+    const y = pb[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) {
+      if (Number(x) !== Number(y)) return Number(x) - Number(y);
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** 版本比较：>0 候选更新，0 相同，<0 候选更旧；预发布段也参与排序。 */
+export function compareVersions(candidate, current) {
   const a = versionParts(candidate);
   const b = versionParts(current);
-  if (!a || !b) return false;
-  if (a.major !== b.major) return a.major > b.major;
-  if (a.minor !== b.minor) return a.minor > b.minor;
-  if (a.patch !== b.patch) return a.patch > b.patch;
-  // 只比较正式版；带预发布后缀的版本不主动推送。
-  return false;
+  if (!a || !b) return 0;
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  return comparePre(a.pre, b.pre);
+}
+
+function newerVersion(candidate, current) {
+  return compareVersions(candidate, current) > 0;
 }
 
 function assertHttps(url) {

@@ -1,6 +1,6 @@
 // 生图 / 生视频本地模型目录：由插件自己的媒体目录管理。
 // 每个家族下载到 <媒体目录>/<familyId>/，组件文件按原始文件名保存。
-// 这些权重体积远大于 GGUF 文本模型；本机 2GB 显存只能下载与排队，真正推理需要 8GB+ 显存。
+// 前两个家族是插件自带引擎可实际运行的小模型；Qwen/Wan/H3 体积大，主要面向 8GB+ 显存档位。
 
 export const MEDIA_SOURCES = [
   { id: 'auto', label: '自动（推荐）', hint: 'hf-mirror → AIFastHub → HF 官方' },
@@ -15,6 +15,52 @@ function c(repo, path, target, gb, label, extra = {}) {
 }
 
 export const MEDIA_FAMILIES = [
+  // ---------- 本机可跑的轻量生图 / 生视频：插件自带 stable-diffusion.cpp ----------
+  {
+    id: 'sd-turbo-5.2g',
+    name: 'SD-Turbo 本地极速版',
+    vendor: 'Stability',
+    kind: 'image',
+    params: '0.86B',
+    mode: 'T2I',
+    precision: 'fp16',
+    distilled: true,
+    totalGB: 4.86,
+    minVramGB: 2,
+    recommendedVramGB: 4,
+    repo: 'stabilityai/sd-turbo',
+    source: 'modelscope',
+    license: 'StabilityAI-Community',
+    homepage: 'https://huggingface.co/stabilityai/sd-turbo',
+    tags: ['4 步出图', '2GB 显存可跑', '插件自带引擎'],
+    note: '本机 2GB 显存真正能跑的生图模型：4 步、512×512，CPU 约几分钟一张。首次生成会自动下载约 30MB 的本地推理引擎，不需要 ComfyUI 或 Python。',
+    components: [
+      c('stabilityai/sd-turbo', 'sd_turbo.safetensors', 'checkpoints', 4.86, '主模型', { msRepo: 'AI-ModelScope/sd-turbo' }),
+    ],
+  },
+  {
+    id: 'animatediff-sd15-v2',
+    name: 'AnimateDiff SD1.5（可选）',
+    vendor: 'Stability',
+    kind: 'video',
+    params: '0.86B + 0.45B',
+    mode: 'T2V',
+    precision: 'fp16',
+    distilled: false,
+    totalGB: 5.67,
+    minVramGB: 4,
+    recommendedVramGB: 6,
+    repo: 'stable-diffusion-v1-5/stable-diffusion-v1-5',
+    source: 'modelscope',
+    license: 'CreativeML-OpenRAIL-M',
+    homepage: 'https://huggingface.co/guoyww/animatediff',
+    tags: ['实验归档', 'AnimateDiff v2', '本机 CPU 易出噪点'],
+    note: '可选实验权重，未接入 Harness 视频推理；本机 2GB 显存 / CPU 实测会退化成彩色噪点。要在 Harness 里生成视频，请下载 MiniMax H3 或 Wan 系列。',
+    components: [
+      c('stable-diffusion-v1-5/stable-diffusion-v1-5', 'v1-5-pruned-emaonly.ckpt', 'checkpoints', 3.97, 'SD1.5 主模型', { msRepo: 'AI-ModelScope/stable-diffusion-v1-5' }),
+      c('guoyww/animatediff', 'mm_sd_v15_v2.ckpt', 'motion', 1.69, 'AnimateDiff v2 运动模块', { msRepo: 'Shanghai_AI_Laboratory/animatediff' }),
+    ],
+  },
   // ---------- Qwen-Image 2.1：生图 ----------
   {
     id: 'qwen-image-2.1-int8',
@@ -91,7 +137,30 @@ export const MEDIA_FAMILIES = [
     ],
   },
 
-  // ---------- 千问 Wan 2.2：生视频 ----------
+  // ---------- 千问 Wan 2.1 / 2.2：生视频 ----------
+  {
+    id: 'wan2.1-t2v-1.3b',
+    name: 'Wan 2.1 T2V 1.3B（轻量）',
+    vendor: 'Qwen',
+    kind: 'video',
+    params: '1.3B',
+    mode: 'T2V',
+    precision: 'fp16',
+    distilled: false,
+    totalGB: 9.35,
+    minVramGB: 8,
+    recommendedVramGB: 12,
+    repo: 'Comfy-Org/Wan_2.1_ComfyUI_repackaged',
+    license: 'Apache-2.0',
+    homepage: 'https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged',
+    tags: ['1.3B 最轻量', '8GB 显存', '下载归档'],
+    note: 'Wan 2.1 最轻的文生视频档，约 9.4GB；适合 8GB 显存机器下载归档。当前插件默认视频仍是本机「静帧 + 运镜」，这条用于后续接入真实视频推理。',
+    components: [
+      c('Comfy-Org/Wan_2.1_ComfyUI_repackaged', 'split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors', 'diffusion_models', 2.84, '1.3B 主模型'),
+      c('Comfy-Org/Wan_2.1_ComfyUI_repackaged', 'split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors', 'text_encoders', 6.27, 'UMT5 文本编码器'),
+      c('Comfy-Org/Wan_2.1_ComfyUI_repackaged', 'split_files/vae/wan_2.1_vae.safetensors', 'vae', 0.24, 'Wan 2.1 VAE'),
+    ],
+  },
   {
     id: 'wan2.2-ti2v-5b',
     name: 'Wan 2.2 TI2V 5B',
@@ -271,6 +340,55 @@ export const MEDIA_FAMILIES = [
 
 export function findMediaFamily(id) {
   return MEDIA_FAMILIES.find((x) => x.id === id) || null;
+}
+
+/**
+ * 输入能力：不同视频架构对“以图生视频”的语义不一样，不能一律塞 -i。
+ * - first：单张首帧（Wan 2.2 TI2V 5B / Wan 2.2 I2V）
+ * - first-last：首帧 + 尾帧（MiniMax H3 FL2VA 系列）
+ * - reference：参考图（MiniMax H3 Ref2VA）
+ * - reference-video：参考视频 + 角色图（Wan 2.2 Animate）
+ * - none：纯文生视频
+ * 图片模型统一走 init image（-i + --strength），这里返回 image。
+ */
+export function mediaInputMode(family) {
+  const id = typeof family === 'string' ? family : family && family.id;
+  if (!id) return 'none';
+  if (id.startsWith('qwen-image') || id === 'sd-turbo-5.2g') return 'image';
+  if (id === 'wan2.2-ti2v-5b' || id === 'wan2.2-i2v-14b-q4km') return 'first';
+  if (id === 'minimax-h3-fl2va-pruned-int8' || id === 'minimax-h3-turbo-8step') return 'first-last';
+  if (id === 'minimax-h3-ref2va-turbo') return 'reference';
+  if (id === 'wan2.2-animate-14b') return 'reference-video';
+  return 'none';
+}
+
+/** 已蒸馏/带 4-step LoRA 的档位用更少步数，这是当前最快的真实推理路径。 */
+export function mediaDefaultSteps(family) {
+  const id = typeof family === 'string' ? family : family && family.id;
+  if (!id) return 4;
+  if (id === 'sd-turbo-5.2g') return 4;
+  if (id === 'animatediff-sd15-v2') return 12;
+  if (id === 'qwen-image-2.1-turbo-8step' || id === 'qwen-image-2.1-lightning-8step') return 8;
+  if (id.startsWith('qwen-image')) return 20;
+  if (id === 'minimax-h3-turbo-8step') return 8;
+  if (id === 'minimax-h3-ref2va-turbo') return 4;
+  if (id.includes('4step') || id.includes('4-step') || id.includes('i2v-14b-q4km')) return 4;
+  if (id === 'minimax-h3-fl2va-pruned-int8') return 20;
+  return 20;
+}
+
+/** 视频默认时长按架构取：H3 原生 24fps，Wan 走 16fps，避免所有模型都硬塞 24 帧 8fps。 */
+export function mediaDefaultFrames(family) {
+  const id = typeof family === 'string' ? family : family && family.id;
+  // H3 的帧数需要满足 (N-5) % 17 == 0；22 帧是 24fps 下最短的合法档位。
+  if (id && id.includes('minimax-h3')) return 22;
+  return 16;
+}
+
+export function mediaDefaultFps(family) {
+  const id = typeof family === 'string' ? family : family && family.id;
+  if (id && id.includes('minimax-h3')) return 24;
+  return 16;
 }
 
 export function mediaTags() {

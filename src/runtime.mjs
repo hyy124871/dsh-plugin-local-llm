@@ -5,14 +5,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DATA_DIR, ensureDir, logDir, patchConfig } from './settings.mjs';
 import { detect as detectHardware, powershellExe } from './hardware.mjs';
 
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_ROOT = path.join(DATA_DIR, 'runtime');
 const RUNTIME_DIR = path.join(RUNTIME_ROOT, 'llama.cpp');
+const BUNDLED_RUNTIME_DIR = path.join(
+  PLUGIN_ROOT,
+  'assets',
+  'runtime',
+  process.platform === 'win32' ? 'win-cpu' : process.platform === 'darwin' ? 'macos' : 'linux',
+);
+const BUNDLED_RUNTIME_VERSION = 'b12606';
 const RELEASE_API = 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1';
 // GitHub 的 release 资产在部分网络会直连超时，按顺序回退到两个可用加速前缀。
 const GH_MIRRORS = ['https://gh-proxy.com/', 'https://ghproxy.net/'];
@@ -31,6 +40,28 @@ let server = {
 let proc = null;
 const warmedPorts = new Set();
 const SERVER_FILE = path.join(DATA_DIR, 'server.json');
+
+// 小模型热备：在两个“模型 + KV 实际占用 <=4GB”的模型之间来回切换时，保留上一个进程；
+// 只保留一个，第三个模型启动前先回收，避免 15GB 机器被多个 llama-server 拖到换页。
+const HOT_MAX_GB = 4;
+let hotServer = null;
+let hotProc = null;
+
+function hotKeepable(state) {
+  if (!state || !state.pid || state.status !== 'running' || !state.tierPlan) return false;
+  const modelGB = Number(state.tierPlan?.modelGB || 0);
+  const kvGB = Number(state.tierPlan?.kvGB || 0);
+  // 不能只看模型文件大小：Spark 1M 的 KV 就有 3.9GB，热备会吃掉 5GB 以上内存。
+  return modelGB + kvGB <= HOT_MAX_GB;
+}
+
+async function retireHot() {
+  const old = hotServer;
+  hotServer = null;
+  hotProc = null;
+  if (!old?.pid) return;
+  await retirePid(old.pid, old.port).catch(() => {});
+}
 
 function isExe(p) {
   try {
@@ -272,6 +303,11 @@ function gbOf(bytes) {
   return Math.round((Number(bytes) || 0) / 1073741824 * 10) / 10;
 }
 
+/** 供供给层面板复用的 KV 估算：与启动参数使用同一份 GGUF 元数据口径。 */
+export function kvEstimateGB(meta, ctx, kvType = 'q4_0') {
+  return gbOf(estimateKvBytes(meta || {}, ctx, kvType));
+}
+
 /** 三层加载计划：能进显存的层 → GPU，剩余层 → 内存，模型文件超出内存 → mmap 硬盘。 */
 export async function computeTierPlan(cfg, model, ctx = cfg.runtime.ctx || 4096) {
   const hw = await detectHardware({ modelsDir: cfg.modelsDir }).catch(() => null);
@@ -282,16 +318,24 @@ export async function computeTierPlan(cfg, model, ctx = cfg.runtime.ctx || 4096)
   const backend = String(cfg.runtime.build || '').toLowerCase();
   const vramGB = Number(hw?.vramGB) || 0;
   const ramGB = Number(hw?.ramGB) || 0;
-  const kvGB = gbOf(estimateKvBytes(meta, ctx, resolveKvCache(cfg, model.path, ctx)));
+  const kvType = resolveKvCache(cfg, model.path, ctx, { vramGB });
+  const kvGB = gbOf(estimateKvBytes(meta, ctx, kvType));
   const layerGB = modelGB / blocks;
   const reserveGB = 0.15 + Math.min(2.5, kvGB);
+  const fullGpuGB = modelGB + kvGB + 0.15;
   let ngl = 0;
   if (backend === 'cuda' || backend === 'vulkan' || backend === 'metal') {
-    ngl = Math.floor((vramGB - reserveGB) / Math.max(0.01, layerGB));
-    ngl = Math.max(0, Math.min(blocks, ngl));
-    // 2GB 级弱显存跑 2B 以下小模型时，GPU 解码往往打不过 4 核 CPU：
-    // 权重能塞进显存不代表值得塞，PCIe/驱动开销会拖慢每 token。
-    if (modelGB <= 2.5 && vramGB <= 4) ngl = 0;
+    if (fullGpuGB <= vramGB) {
+      // 2GB 级弱显存也能跑小模型：Qwen3.8 2B + 64K q4 KV 实测
+      // 23.2 tok/s（CPU 6.1 tok/s），只要权重和 KV 能同时放进显存就值得全量上 GPU。
+      ngl = blocks;
+    } else {
+      ngl = Math.floor((vramGB - reserveGB) / Math.max(0.01, layerGB));
+      ngl = Math.max(0, Math.min(blocks, ngl));
+      // 2GB 级弱显存放不下完整权重时，部分 offload 的 PCIe 往返开销会拖慢 2B 以下小模型；
+      // 这种情况仍走 CPU，避免“看起来用了 GPU 反而更慢”。
+      if (modelGB <= 2.5 && vramGB <= 4 && ngl < blocks) ngl = 0;
+    }
   }
   const gpuGB = Math.round(ngl * layerGB * 10) / 10;
   const ramNeedGB = Math.round((modelGB - gpuGB) * 10) / 10;
@@ -331,27 +375,44 @@ export async function recommendedContext(cfg, model) {
   const cap = Math.max(4096, Number(cfg.runtime?.ctx) || declared);
   const backend = String(detectRuntime(cfg).build || cfg.runtime?.build || 'cpu').toLowerCase();
   const gpuBackend = ['cuda', 'vulkan', 'metal'].includes(backend);
-  const cacheKey = [file, stat.size, stat.mtimeMs, backend, cfg.runtime?.kvCache, cap, declared].join(':');
+  const selected = selectedContext(cfg, model);
+  const cacheKey = [file, stat.size, stat.mtimeMs, backend, cfg.runtime?.kvCache, cap, declared, selected].join(':');
   const cached = ctxPlanCache.get(cacheKey);
   if (cached) return cached;
   const hw = await detectHardware({ modelsDir: cfg.modelsDir }).catch(() => null);
   const vramGB = Number(hw?.vramGB) || 0;
   const ramGB = Number(hw?.ramGB) || 0;
   const modelGB = gbOf(modelBytes(file));
-  // 与 computeTierPlan 的弱显存规则保持一致：2.5GB 以下模型 + 4GB 以下显存走 CPU，
-  // 此时上下文预算必须按内存算，不能按 2GB 显存算，否则 Spark 1.7B 会被卡在 8K。
-  const weakGpu = gpuBackend && modelGB <= 2.5 && vramGB <= 4;
-  const limitGB = weakGpu ? ramGB : gpuBackend ? vramGB : ramGB;
-  if (!limitGB) return Math.min(declared, cap);
-  const reserveGB = weakGpu ? 2.0 : gpuBackend ? 0.1 : 2.0;
   const steps = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192]
     .filter((n) => n <= declared && n <= cap);
   if (!steps.length) steps.push(Math.min(declared, cap));
-  let chosen = steps[steps.length - 1];
-  for (const n of steps) {
-    const kvGB = gbOf(estimateKvBytes(meta, n, resolveKvCache(cfg, file, n)));
-    if (modelGB + kvGB + reserveGB <= limitGB) { chosen = n; break; }
+
+  // GPU-first：优先选一个“权重 + KV 全进显存”的上下文。2GB 显存上 Qwen3.8 2B + 64K
+  // 实测 23 tok/s，而 CPU 只有 6 tok/s；放不下时才回退到内存大上下文。
+  let gpuFit = 0;
+  if (gpuBackend && vramGB > 0) {
+    for (const n of steps) {
+      const kvGB = gbOf(estimateKvBytes(meta, n, resolveKvCache(cfg, file, n, { vramGB })));
+      if (modelGB + kvGB + 0.15 <= vramGB && n >= 65536) { gpuFit = n; break; }
+    }
   }
+
+  // 内存容量上限：弱显存放不下完整权重时按内存算，否则按显存算。
+  const weakGpu = gpuBackend && modelGB <= 2.5 && vramGB <= 4;
+  const limitGB = weakGpu ? ramGB : gpuBackend ? vramGB : ramGB;
+  const reserveGB = weakGpu ? 2.0 : gpuBackend ? 0.1 : 2.0;
+  let ramFit = steps[steps.length - 1];
+  if (limitGB) {
+    for (const n of steps) {
+      const kvGB = gbOf(estimateKvBytes(meta, n, resolveKvCache(cfg, file, n, { vramGB })));
+      if (modelGB + kvGB + reserveGB <= limitGB) { ramFit = n; break; }
+    }
+  }
+
+  // 用户按模型手动选定的上下文优先；没有手动选择时才自动挑 GPU 能全量放下的档位。
+  const chosen = selected > 0
+    ? Math.min(selected, ramFit || selected)
+    : (gpuFit || ramFit || steps[steps.length - 1]);
   ctxPlanCache.set(cacheKey, chosen);
   if (ctxPlanCache.size > 128) ctxPlanCache.delete(ctxPlanCache.keys().next().value);
   return chosen;
@@ -371,7 +432,7 @@ export function runtimeVersion(exe) {  try {
 
 export function detectRuntime(cfg = {}, force = false) {
   const key = String(cfg.runtime?.path || '');
-  if (!force && runtimeDetectCache.info && Date.now() - runtimeDetectCache.at < 60 * 1000 && runtimeDetectCache.path === key) {
+  if (!force && runtimeDetectCache.info && Date.now() - runtimeDetectCache.at < 10 * 60 * 1000 && runtimeDetectCache.path === key) {
     return runtimeDetectCache.info;
   }
   const candidates = [];
@@ -379,7 +440,12 @@ export function detectRuntime(cfg = {}, force = false) {
     const p = /\.exe$/.test(cfg.runtime.path) || !fs.existsSync(cfg.runtime.path) ? cfg.runtime.path : findExeIn(cfg.runtime.path, 4);
     candidates.push(p);
   }
-  candidates.push(findExeIn(RUNTIME_DIR, 4));
+  const dataExe = findExeIn(RUNTIME_DIR, 4);
+  const dataIsGpu = Boolean(dataExe && /cuda|vulkan/i.test(dataExe));
+  if (dataIsGpu) candidates.push(dataExe);
+  // 内置 CPU 运行时（b12606）优先于旧版下载的 CPU 包；用户显式路径和 CUDA/Vulkan 仍然优先。
+  candidates.push(findExeIn(BUNDLED_RUNTIME_DIR, 4));
+  if (dataExe && !dataIsGpu) candidates.push(dataExe);
   candidates.push(fromPath());
   if (process.platform === 'win32') {
     for (const c of [
@@ -399,7 +465,8 @@ export function detectRuntime(cfg = {}, force = false) {
     return miss;
   }
   const dir = path.dirname(exe);
-  const version = runtimeVersion(exe) || cfg.runtime?.version || '';
+  // 面板每次快照都 spawn 一次 --version 会白等约 0.7s；配置里已有版本时直接用。
+  const version = cfg.runtime?.version || runtimeVersion(exe) || (dir === BUNDLED_RUNTIME_DIR ? BUNDLED_RUNTIME_VERSION : '') || '';
   let build = '';
   if (/cuda/i.test(dir)) build = 'cuda';
   else if (/vulkan/i.test(dir)) build = 'vulkan';
@@ -573,7 +640,9 @@ async function portFree(port) {
     const srv = net.createServer();
     srv.once('error', () => resolve(false));
     srv.once('listening', () => srv.close(() => resolve(true)));
-    srv.listen(port, '127.0.0.1');
+    // 不能只测 127.0.0.1：API 服务绑定 0.0.0.0 时，Windows 仍允许另一个
+    // 进程绑定 127.0.0.1 同端口，会把聊天请求发给 API 服务（报 API Key 无效）。
+    srv.listen(port, '0.0.0.0');
   });
 }
 
@@ -669,9 +738,9 @@ async function waitReady(port, timeoutSec, candidate = server) {
     if (candidate.status === 'error' || candidate.status === 'stopped') return false;
     const h = await health(port, 1800);
     if (h.ok) return true;
-    // 前 15 秒用 500ms 快探，模型一就绪就立刻返回；之后退到 1s，避免长时间空转。
+    // 前 15 秒用 250ms 快探，模型一就绪就立刻返回；之后退到 1s，避免长时间空转。
     const age = Date.now() - started;
-    await new Promise((r) => setTimeout(r, age < 15000 ? 500 : 1000));
+    await new Promise((r) => setTimeout(r, age < 15000 ? 250 : 1000));
   }
   return false;
 }
@@ -711,12 +780,18 @@ export function selectedContext(cfg, model) {
   return native > 0 ? Math.min(raw, native) : raw;
 }
 
-function resolveKvCache(cfg, modelPath, ctx) {
+function resolveKvCache(cfg, modelPath, ctx, opts = {}) {
+  const preferred = String(opts.cacheType || '').toLowerCase();
+  if (['f16', 'q8_0', 'q4_0', 'q5_1', 'q5_0', 'q4_1'].includes(preferred)) return preferred;
   const raw = String(cfg.runtime.kvCache || 'auto').toLowerCase();
   if (raw !== 'auto') return raw;
   try {
     const modelGB = modelBytes(modelPath) / 1073741824;
-    // 2B 在 64K 上下文下 f16 KV 实测 8.6 → 9.8 tok/s；
+    const vramGB = Number(opts.vramGB) || 0;
+    // 2GB 级弱显存：64K f16 KV 就要 0.8GB，2B 权重 + KV 会直接 OOM；
+    // 改用 q4_0 KV，Qwen3.8 2B 64K 实测能全量进 2GB 显存，23 tok/s。
+    if (vramGB > 0 && vramGB <= 4 && modelGB <= 4 && Number(ctx) <= 131072) return 'q4_0';
+    // 大显存或较短上下文：2B 在 64K 上下文下 f16 KV 实测 8.6 → 9.8 tok/s；
     // 0.8B 的 256K 上下文改用 f16 会翻倍 KV 带宽，实测反而掉到 18，所以保留 q4_0。
     return modelGB <= 4 && Number(ctx) <= 131072 ? 'f16' : 'q4_0';
   } catch {
@@ -743,11 +818,13 @@ function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = thread
   const fa = cfg.runtime.flashAttn || 'auto';
   if (fa !== 'auto') args.push('--flash-attn', fa);
   else args.push('--flash-attn', 'auto');
-  const kv = resolveKvCache(cfg, model.path, opts.ctx);
+  const kv = resolveKvCache(cfg, model.path, opts.ctx, { vramGB: Number(opts.vramGB) || 0, cacheType: opts.cacheType });
   if (kv !== 'f16') args.push('--cache-type-k', kv, '--cache-type-v', kv);
   const batch = Number(cfg.runtime.batch) || 1024;
   const ubatch = Number(cfg.runtime.ubatch) || 512;
   args.push('-b', String(batch), '-ub', String(ubatch));
+  // 打开 /metrics，供网关 /metrics 代理；没有这个开关时服务端返回 501。
+  args.push('--metrics');
   // 多轮对话把已算过的 KV 前缀复用起来；chunk 太小反而增加查找开销，256 是这几档小模型的折中。
   const cacheReuse = Number(cfg.runtime.cacheReuse ?? 256);
   if (Number.isFinite(cacheReuse) && cacheReuse > 0) args.push('--cache-reuse', String(Math.floor(cacheReuse)));
@@ -773,13 +850,51 @@ async function startServerInner(cfg, model, opts = {}) {
       // 状态是 running 不代表进程还活着：先探一次 /health，死了就重建。
       const healthy = await health(server.port);
       if (healthy.ok) {
-        await warmupOnce(server.port, cfg);
+        // 已经热过的端口直接返回，不再用 1-token 预热阻塞模型切换。
+        void warmupOnce(server.port, cfg).catch(() => {});
         return server;
       }
       pushLog('已有 server 状态为 running 但 /health 不通过，重建进程');
     }
   }
   if (!model || !model.path || !fs.existsSync(model.path)) throw new Error('模型文件不存在：' + (model?.path || '(空)'));
+
+  // 热备命中：模型还在另一个端口上运行，健康就直接换回，完全跳过加载。
+  if (hotServer && model.path && path.resolve(hotServer.modelPath || '') === path.resolve(model.path) && hotServer.status === 'running') {
+    const healthy = await health(hotServer.port);
+    if (healthy.ok) {
+      const incoming = hotServer;
+      const incomingProc = hotProc;
+      hotServer = null;
+      hotProc = null;
+      if (previous && previous.pid && previous.pid !== incoming.pid) {
+        if (hotKeepable(previous)) {
+          // 当前模型降为新的热备，两个小模型互换，下一次切回同样免加载。
+          hotServer = previous;
+          hotProc = oldProc;
+        } else {
+          void retirePid(previous.pid, previous.port).catch(() => {});
+        }
+      }
+      server = incoming;
+      proc = incomingProc;
+      try {
+        fs.writeFileSync(SERVER_FILE, JSON.stringify({
+          pid: server.pid, port: server.port, modelPath: server.modelPath, modelName: server.modelName,
+          modelId: server.modelId, apiKey: cfg.apiKey, startedAt: server.startedAt, exe: server.exe,
+          hotPid: hotServer?.pid || null, hotPort: hotServer?.port || null, hotModelId: hotServer?.modelId || '',
+          ctx: server.ctx, ngl: server.ngl, tierPlan: server.tierPlan, threads: server.threads,
+          backend: server.backend, reasoningEffort: server.reasoningEffort,
+        }, null, 2), 'utf8');
+      } catch { /* ignore */ }
+      return server;
+    }
+    // 热备进程已经死了，回收后继续按正常流程加载。
+    await retireHot();
+  }
+  // 启动第三个模型前先回收旧热备，避免两个空闲进程 + 新模型同时占内存。
+  if (hotServer) await retireHot();
+
   const rt = detectRuntime(cfg);
   if (!rt.installed) throw new Error('还没装 llama.cpp 运行时：先在面板里点「下载运行时」或填写 llama-server 路径');
 
@@ -799,12 +914,24 @@ async function startServerInner(cfg, model, opts = {}) {
   }
   if (previous && !overlap) {
     await stopServerInner();
+    // stopServerInner 后旧进程已死亡，不能再把它放进热备。
+    previous.status = 'stopped';
+    previous.pid = null;
   }
 
   const cfgPort = Number(opts.port || cfg.runtime.port || 18080);
+  // 18081/18082 是网关和 API 服务的默认口；不论它们绑定 127 还是 0.0.0.0 都跳过，
+  // 避免 llama-server 和 API 服务同时占 18082 后把请求打到错误的进程。
+  const reservedPorts = new Set([
+    18081, 18082,
+    Number(cfg.gateway?.port) || 0,
+    Number(cfg.apiService?.port) || 0,
+    Number(previous?.port) || 0,
+    Number(hotServer?.port) || 0,
+  ].filter(Boolean));
   let port = cfgPort;
   for (let i = 0; i < 12; i++) {
-    if (await portFree(port + i)) {
+    if (!reservedPorts.has(port + i) && await portFree(port + i)) {
       port = port + i;
       break;
     }
@@ -815,29 +942,57 @@ async function startServerInner(cfg, model, opts = {}) {
   const requestedCtx = Number(opts.ctx);
   const chosenCtx = selectedContext(cfg, model) || (requestedCtx > 0 ? requestedCtx : 0);
   // 用户按模型选定的上下文优先；API 传值只在没有用户选择时兜底。两者都只是上限，仍不能超过本机内存能承受的自动值。
-  const ctx = chosenCtx > 0 ? Math.min(chosenCtx, autoCtx) : autoCtx;
+  let ctx = chosenCtx > 0 ? Math.min(chosenCtx, autoCtx) : autoCtx;
+  // v0.8 的三档显存方案不能只停在面板上：lean/balanced 要真的收上下文，
+  // 否则用户选了“省显存”仍会按 256K 启动，KV 直接把小显存吃满。
+  const supplyProfile = String(cfg.supply?.profile || 'auto');
+  if (supplyProfile === 'lean') ctx = Math.min(ctx, 16384);
+  else if (supplyProfile === 'balanced') ctx = Math.min(ctx, 65536);
+  else if (supplyProfile === 'quality') ctx = Math.min(ctx, 131072);
   const plan = await computeTierPlan({ ...cfg, runtime: { ...cfg.runtime, build: rt.build } }, model, ctx);
   let ngl = Number(opts.ngl ?? cfg.runtime.ngl);
   if ((!Number.isFinite(ngl) || ngl < 0) && cfg.runtime.tiered !== false) ngl = plan.ngl;
   if (!Number.isFinite(ngl) || ngl < 0) ngl = 0;
+  // lean 固定 q4_0 KV；balanced 在 4GB 以下显存也用 q4_0，避免 2B + 64K 直接 OOM。
+  const profileKv = supplyProfile === 'lean' ? 'q4_0'
+    : supplyProfile === 'balanced' ? (Number(plan.vramGB) > 0 && Number(plan.vramGB) <= 4 ? 'q4_0' : 'q8_0')
+      : '';
   const alias = String(opts.alias || model.modelId || model.name || path.basename(model.path, '.gguf'));
   const threadsBatch = Number(cfg.runtime.threadsBatch) > 0
     ? Math.min(16, Number(cfg.runtime.threadsBatch))
     : Math.min(16, threads * 2);
-  const args = buildArgs(cfg, model, port, { ctx, ngl }, threads, alias, threadsBatch);
+  const args = buildArgs(cfg, model, port, { ctx, ngl, vramGB: plan.vramGB, cacheType: profileKv }, threads, alias, threadsBatch);
   const draftModel = resolveDraftModel(cfg, model);
-  if (draftModel) {
+  // build 12606 的 --spec-type 默认 none；只挂 -md 只会把草稿模型加载进内存，
+  // 不会参与解码。这里把面板/配置里的开关翻译成真正的 --spec-type。
+  const rawSpecType = String(cfg.runtime.specType || 'auto').trim().toLowerCase();
+  const specType = rawSpecType === 'auto'
+    ? (Boolean(cfg.runtime.speculative) || Boolean(draftModel) ? 'draft-simple' : 'off')
+    : rawSpecType;
+  if (specType === 'draft-simple' && draftModel) {
     // 2GB MX250 上 0.8B 草稿也放 GPU 只会更慢，固定 0；大显存才交给 auto。
     const draftNgl = Number(plan.vramGB) > 4 ? 'auto' : '0';
     const draftMax = Math.min(16, Math.max(2, Number(cfg.runtime.draftMax) || 8));
     const draftMin = Math.max(0, Math.min(draftMax, Number(cfg.runtime.draftMin) || 2));
     args.push(...[
-      '-md', draftModel,
+      '--spec-type', 'draft-simple',
+      '--spec-draft-model', draftModel,
       '--spec-draft-ngl', draftNgl,
       '--spec-draft-n-max', String(draftMax),
       '--spec-draft-n-min', String(draftMin),
     ]);
+  } else if (specType === 'ngram-mod') {
+    // ngram-mod 不需要草稿权重，靠目标模型自身的 n-gram 复用做草稿。
+    // 默认 48/64/24 对短对话几乎不命中；用配置里的低阈值提高命中率。
+    const nMin = Math.max(4, Math.min(64, Number(cfg.runtime.ngramMin) || 16));
+    const nMax = Math.max(nMin, Math.min(128, Number(cfg.runtime.ngramMax) || 32));
+    const nMatch = Math.max(4, Math.min(64, Number(cfg.runtime.ngramMatch) || 12));
+    args.push('--spec-type', 'ngram-mod');
+    args.push('--spec-ngram-mod-n-min', String(nMin));
+    args.push('--spec-ngram-mod-n-max', String(nMax));
+    args.push('--spec-ngram-mod-n-match', String(nMatch));
   }
+  const specEnabled = Boolean(args.includes('--spec-type'));
 
   const logFile = path.join(logDir(), `server-${Date.now()}.log`);
   const out = fs.createWriteStream(logFile, { flags: 'a' });
@@ -865,14 +1020,15 @@ async function startServerInner(cfg, model, opts = {}) {
     exe: rt.exe,
     params: {
       flashAttn: cfg.runtime.flashAttn,
-      kvCache: resolveKvCache(cfg, model.path, ctx),
+      kvCache: resolveKvCache(cfg, model.path, ctx, { vramGB: plan.vramGB, cacheType: profileKv }),
       batch: cfg.runtime.batch,
       ubatch: cfg.runtime.ubatch,
       mmap: cfg.runtime.mmap,
       mlock: cfg.runtime.mlock,
       parallel: cfg.runtime.parallel,
-      speculative: Boolean(draftModel),
-      draftModel,
+      speculative: specEnabled,
+      specType: specEnabled ? specType : 'off',
+      draftModel: specType === 'draft-simple' ? draftModel : '',
     },
   };
 
@@ -905,6 +1061,13 @@ async function startServerInner(cfg, model, opts = {}) {
         candidate.status = 'error';
         candidate.error = `llama-server 退出（code ${code}）`;
       }
+      if (hotProc === myChild) {
+        hotProc = null;
+        if (hotServer && hotServer.pid === myChild.pid) {
+          hotServer.status = 'stopped';
+          hotServer.pid = null;
+        }
+      }
       if (proc === myChild) proc = null;
       // 只有当前生效的 server 才清理 server.json；旧进程退出不能删掉新进程的状态文件。
       if (server === candidate) {
@@ -925,25 +1088,58 @@ async function startServerInner(cfg, model, opts = {}) {
   try {
     child = launch(args);
     // 草稿模型若和主模型不兼容，不能把整个槽位卡死：90 秒内没起来就回退。
-    let ready = await waitReady(port, draftModel ? Math.min(timeout, 90) : timeout, candidate);
-    if (!ready && draftModel) {
+    let ready = await waitReady(port, specType === 'draft-simple' ? Math.min(timeout, 90) : timeout, candidate);
+    if (!ready && specType === 'draft-simple') {
       pushLog('草稿模型加载失败，回退到无投机解码重试');
       killChild(child);
       await new Promise((r) => setTimeout(r, 800));
       candidate.status = 'loading';
       candidate.error = null;
       candidate.pid = null;
-      // 去掉 -md 及其参数，其他参数原样保留。
+      // 去掉整组 --spec-type / --spec-draft-* 参数，其他参数原样保留。
+      const specFlags = new Set([
+        '--spec-type', '--spec-draft-model', '-md', '--spec-draft-ngl',
+        '--spec-draft-n-max', '--spec-draft-n-min',
+      ]);
       const plainArgs = args.filter((a, i) => {
-        if (a === '-md') return false;
-        if (args[i - 1] === '-md') return false;
-        if (a === '--spec-draft-ngl' || a === '--spec-draft-n-max' || a === '--spec-draft-n-min') return false;
-        if (args[i - 1] === '--spec-draft-ngl' || args[i - 1] === '--spec-draft-n-max' || args[i - 1] === '--spec-draft-n-min') return false;
+        if (specFlags.has(a)) return false;
+        if (specFlags.has(args[i - 1])) return false;
         return true;
       });
       child = launch(plainArgs);
       ready = await waitReady(port, timeout, candidate);
-      if (ready) candidate.params.speculative = false;
+      if (ready) {
+        candidate.params.speculative = false;
+        candidate.params.specType = 'off';
+      }
+    }
+    if (!ready) {
+      killChild(child);
+      // Vulkan/CUDA 初始化 OOM 是显卡驱动层的失败，不应该让整个模型切换卡死。
+      // 只要日志里出现分配失败，就自动退回 CPU（ngl=0）再拉一次；这是保命路径，
+      // 不改变用户原本的 GPU 参数，失败后仍保留原始错误。
+      let gpuOom = false;
+      if (Number(ngl) > 0 && cfg.runtime.autoCpuFallback !== false && cfg.supply?.allowCpuFallback !== false) {
+        try {
+          const tail = fs.readFileSync(logFile, 'utf8').slice(-12000);
+          gpuOom = /failed to allocate|out of memory|ErrorOutOfDeviceMemory|Device memory allocation|OOM/i.test(tail);
+        } catch { /* ignore */ }
+      }
+      if (gpuOom) {
+        pushLog('GPU 初始化显存不足，自动退回 CPU 重试');
+        await new Promise((r) => setTimeout(r, 600));
+        candidate.status = 'loading';
+        candidate.error = null;
+        candidate.pid = null;
+        const cpuArgs = buildArgs(cfg, model, port, { ctx, ngl: 0, vramGB: plan.vramGB, cacheType: profileKv }, threads, alias, threadsBatch);
+        child = launch(cpuArgs);
+        ready = await waitReady(port, timeout, candidate);
+        if (ready) {
+          candidate.ngl = 0;
+          candidate.tierPlan = { ...plan, ngl: 0, mode: 'cpu-fallback', note: 'GPU 初始化 OOM，已自动退回 CPU' };
+          candidate.params.kvCache = resolveKvCache(cfg, model.path, ctx, { vramGB: 0 });
+        }
+      }
     }
     if (!ready) {
       killChild(child);
@@ -962,16 +1158,23 @@ async function startServerInner(cfg, model, opts = {}) {
   }
   candidate.status = 'running';
 
-  // 新服务已就绪，再回收旧进程；如果旧进程已经退出则跳过。
+  // 新服务已就绪：小模型留在热备，切回时直接复用；大模型立即回收释放内存。
   if (previous && previous.pid && previous.pid !== candidate.pid) {
-    await retirePid(previous.pid, previous.port).catch(() => {});
+    if (hotKeepable(previous)) {
+      hotServer = previous;
+      hotProc = oldProc;
+    } else {
+      void retirePid(previous.pid, previous.port).catch(() => {});
+    }
   }
 
   server = candidate;
   proc = child;
   if (opts.warmup !== false) {
-    await warmupOnce(port, cfg);
-    if (!warmedPorts.has(port)) pushLog('预热请求未成功，首个真实请求仍会稍慢');
+    // 预热只影响首 token，不应让“切换模型”多等最多 8 秒；放到后台跑。
+    void warmupOnce(port, cfg)
+      .then(() => { if (!warmedPorts.has(port)) pushLog('预热请求未成功，首个真实请求仍会稍慢'); })
+      .catch(() => {});
   }
   try {
     fs.writeFileSync(SERVER_FILE, JSON.stringify({
@@ -989,6 +1192,9 @@ async function startServerInner(cfg, model, opts = {}) {
       threads: server.threads,
       backend: server.backend,
       reasoningEffort: server.reasoningEffort,
+      hotPid: hotServer?.pid || null,
+      hotPort: hotServer?.port || null,
+      hotModelId: hotServer?.modelId || '',
     }, null, 2), 'utf8');
   } catch {
     /* ignore */
@@ -1001,7 +1207,7 @@ async function retirePid(pid, port) {
   if (!pid) return;
   try { process.kill(pid, 0); } catch { return; }
   try { process.kill(pid); } catch { /* ignore */ }
-  await new Promise((r) => setTimeout(r, 1200));
+  await new Promise((r) => setTimeout(r, 350));
   try { process.kill(pid, 0); } catch {
     if (port) warmedPorts.delete(port);
     return;
@@ -1015,6 +1221,8 @@ async function retirePid(pid, port) {
 
 async function stopServerInner() {
   stopping = true;
+  // 停止/生图前也要回收热备，否则两个进程同时占内存会把图片加载拖慢。
+  await retireHot();
   let pid = server.pid;
   // 独立 CLI / 新进程里模块状态是空的：从 server.json 把上次启动的 PID 找回来再杀。
   if (!pid) {
@@ -1031,7 +1239,7 @@ async function stopServerInner() {
     } catch {
       /* ignore */
     }
-    await new Promise((r) => setTimeout(r, 1200));
+    await new Promise((r) => setTimeout(r, 350));
     if (process.platform === 'win32' && proc && proc.pid) {
       try {
         spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, timeout: 8000 });
@@ -1097,6 +1305,9 @@ export function serverStatus() {
     baseUrl: server.port ? baseUrl(server.port) : null,
     apiBase: server.port ? apiBase(server.port) : null,
     webUi: server.port ? baseUrl(server.port) : null,
+    hot: hotServer && hotServer.status === 'running'
+      ? { modelId: hotServer.modelId, modelName: hotServer.modelName, port: hotServer.port, ctx: hotServer.ctx, ngl: hotServer.ngl }
+      : null,
   };
 }
 
@@ -1105,6 +1316,10 @@ export async function adoptServer(cfg) {
   try {
     const saved = JSON.parse(fs.readFileSync(SERVER_FILE, 'utf8'));
     if (!saved?.pid || !saved?.port) return null;
+    // 上一次插件实例的热备进程不在当前进程树里；重新接管时先回收，避免留下无主 llama-server。
+    if (saved.hotPid && saved.hotPid !== saved.pid) {
+      await retirePid(saved.hotPid, saved.hotPort).catch(() => {});
+    }
     try {
       process.kill(saved.pid, 0);
     } catch {
@@ -1139,7 +1354,9 @@ export async function adoptServer(cfg) {
       reasoningEffort: saved.reasoningEffort || cfg.runtime?.reasoningEffort || 'default',
       params: null,
     };
-    await warmupOnce(server.port, cfg);
+    // 接管的是上一次已经跑起来、且 /health 通过的实例，预热不应挡首个请求；
+    // 后台再补一次 warmup，避免每次重启网关都白等最多 8 秒。
+    void warmupOnce(server.port, cfg).catch(() => {});
     return server;
   } catch {
     return null;

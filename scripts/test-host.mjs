@@ -93,5 +93,14 @@ await post({ action: 'removeImported', id: importedId, deleteFiles: false });
 console.log('imported removed');
 
 srv.close();
+// 插件 boot() 会启动内置网关和 API 服务；测试结束后必须显式停掉，
+// 否则进程会一直挂在 18082，后续 smoke-api 永远等不到端口。
+try {
+  const api = await import('../src/api-service.mjs');
+  api.stopApiService();
+  const gw = await import('../src/gateway.mjs');
+  if (typeof gw.stopGateway === 'function') await gw.stopGateway();
+} catch { /* 测试清理失败不掩盖真实断言 */ }
 fs.rmSync(home, { recursive: true, force: true });
 console.log('SELFTEST PASS');
+process.exit(0);

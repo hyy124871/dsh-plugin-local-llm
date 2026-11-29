@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { ensureDir, expandHome, patchConfig, DATA_DIR } from './settings.mjs';
 import { scanImported, removeImported } from './importer.mjs';
 import { modelContextLength } from './runtime.mjs';
+import { capabilitiesFor } from './capabilities.mjs';
 
 const HF_APIS = ['https://hf-mirror.com/api/models', 'https://aifasthub.com/api/models', 'https://huggingface.co/api/models'];
 const TREE_TTL = 15 * 60 * 1000;
@@ -120,12 +121,12 @@ function encodePath(p) {
     .join('/');
 }
 
-export function fileUrl(cfg, repo, filePath, source) {
-  return `${sourceBase(source || cfg.source || 'hf-mirror', repo)}/${encodePath(filePath)}`;
+export function fileUrl(cfg, repo, filePath, source, repoOverride = '') {
+  return `${sourceBase(source || cfg.source || 'hf-mirror', repoOverride || repo)}/${encodePath(filePath)}`;
 }
 
-/** 多源候选：选定源优先，失败后按国内优先顺序回退。 */
-export function fileUrls(cfg, repo, filePath, preferred) {
+/** 多源候选：选定源优先，失败后按国内优先顺序回退。mirrors 可给某个源单独指定仓库名。 */
+export function fileUrls(cfg, repo, filePath, preferred, mirrors = {}) {
   const source = String(preferred || cfg.source || 'auto');
   const order = source === 'auto'
     ? ['hf-mirror', 'aifasthub', 'modelscope', 'hf']
@@ -136,7 +137,10 @@ export function fileUrls(cfg, repo, filePath, preferred) {
         : source === 'aifasthub'
           ? ['aifasthub', 'hf-mirror', 'modelscope', 'hf']
           : ['hf-mirror', 'aifasthub', 'modelscope', 'hf'];
-  return [...new Set(order)].map((s) => ({ source: s, url: fileUrl(cfg, repo, filePath, s) }));
+  return [...new Set(order)].map((s) => ({
+    source: s,
+    url: fileUrl(cfg, repo, filePath, s, s === 'modelscope' ? mirrors.modelscope : (s === 'hf' ? mirrors.hf : '')),
+  }));
 }
 
 export function freeGB(dir) {
@@ -591,7 +595,7 @@ export function scanModels(cfg, families) {
       } catch {
         /* no manifest yet */
       }
-      out.push({
+      const rec = {
         familyId: f.id,
         familyName: f.name,
         quantId: q.id,
@@ -605,7 +609,9 @@ export function scanModels(cfg, families) {
         complete: Boolean(manifest),
         source: manifest?.source || 'local',
         modelId: modelIdFor(f.id, q.id),
-      });
+      };
+      rec.capabilities = capabilitiesFor(f, q, rec);
+      out.push(rec);
     }
   }
   // 本地导入的模型作为独立条目追加；它们不依赖目录结构。

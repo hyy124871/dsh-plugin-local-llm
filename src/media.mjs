@@ -194,7 +194,7 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
   const id = family.id + '-' + Date.now().toString(36);
   const job = {
     id, key, familyId: family.id, name: family.name, status: 'resolving',
-    dir, source: opts.source || cfg.source || 'auto',
+    dir, source: (opts.source && opts.source !== 'auto' ? opts.source : (family.source || opts.source || cfg.source || 'auto')),
     components: [], doneByComponent: [], totalBytes: 0, doneBytes: 0, bytesPerSec: 0,
     active: '', startedAt: Date.now(), finishedAt: null, error: null, cancel: false,
     controller: new AbortController(),
@@ -206,22 +206,27 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
     try {
       const allByRepo = new Map();
       for (const comp of family.components) {
-        if (!allByRepo.has(comp.repo)) {
-          allByRepo.set(comp.repo, await listRepoFiles(comp.repo, cfg, { extensions: /\.(safetensors|gguf|json|txt|bin|pth)$/i }).catch(() => []));
+        // ModelScope 的仓库名和 HF 不同；走魔搭时直接用声明的文件大小，不再请求 HF 文件树。
+        const msRepo = job.source === 'modelscope' ? String(comp.msRepo || '') : '';
+        let hit = null;
+        if (!msRepo) {
+          if (!allByRepo.has(comp.repo)) {
+            allByRepo.set(comp.repo, await listRepoFiles(comp.repo, cfg, { extensions: /\.(safetensors|gguf|json|txt|bin|pth)$/i }).catch(() => []));
+          }
+          const files = allByRepo.get(comp.repo) || [];
+          hit = files.find((f) => f.path === comp.path) || files.find((f) => f.path.endsWith('/' + path.basename(comp.path)));
         }
-        const files = allByRepo.get(comp.repo) || [];
-        const hit = files.find((f) => f.path === comp.path) || files.find((f) => f.path.endsWith('/' + path.basename(comp.path)));
         const size = Number(hit?.size) || Math.round((Number(comp.gb) || 0) * 1073741824);
         const dest = path.join(dir, path.basename(comp.path));
         job.components.push({
-          repo: comp.repo,
+          repo: msRepo || comp.repo,
           path: comp.path,
           target: family.id,
           dest,
           size,
           gb: Number(comp.gb) || Math.round((size / 1073741824) * 100) / 100,
           label: comp.label || '',
-          urls: fileUrls(cfg, comp.repo, comp.path, job.source),
+          urls: fileUrls(cfg, comp.repo, comp.path, job.source, { modelscope: comp.msRepo || '' }),
         });
       }
       job.doneByComponent = job.components.map(() => 0);

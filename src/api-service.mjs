@@ -3,6 +3,7 @@
 // 并强制外部 API Key，避免把本机模型裸奔到局域网。
 
 import http from 'node:http';
+import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { loadConfig, patchConfig, readCatalogCache } from './settings.mjs';
@@ -10,6 +11,7 @@ import { allFamilies } from './catalog.mjs';
 import { scanModels } from './download.mjs';
 import { gatewayStatus } from './gateway.mjs';
 import { serverStatus } from './runtime.mjs';
+import { generateMedia, mediaOutputPath } from './media-engine.mjs';
 
 let apiServer = null;
 let apiError = '';
@@ -19,21 +21,49 @@ let lastRequestAt = '';
 
 function modelList(cfg) {
   const families = allFamilies(cfg.customModels, readCatalogCache().families);
-  return scanModels(cfg, families).map((m) => ({
-    id: m.modelId,
-    object: 'model',
-    created: Math.floor(Date.now() / 1000),
-    owned_by: 'local-llm',
-    name: `${m.familyName} ${m.label}`.trim(),
-    size: m.bytes,
-    details: {
-      family: m.familyName,
-      quantization: m.label,
-      parameter_size: m.label,
-      format: 'gguf',
-      context_length: m.contextLength || 0,
-    },
-  }));
+  return scanModels(cfg, families).map((m) => {
+    const shortId = String(m.modelId || '').replace(/^local-/, '');
+    const pretty = `${m.familyName} ${m.label}`.trim();
+    return {
+      id: shortId,
+      canonical_id: m.modelId,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: 'local-llm',
+      name: shortId,
+      short_id: shortId,
+      display_name: pretty,
+      size: m.bytes,
+      details: {
+        family: m.familyName,
+        quantization: m.label,
+        parameter_size: m.label,
+        format: 'gguf',
+        context_length: m.contextLength || 0,
+      },
+    };
+  });
+}
+
+function normalizeModelName(value) {
+  return String(value || '').trim().toLowerCase().replace(/[·•]/g, ' ').replace(/\s+/g, ' ');
+}
+
+function modelAliases(m) {
+  const short = String(m.id || '').replace(/^local-/, '');
+  const family = m.details?.family || '';
+  const quant = m.details?.quantization || '';
+  return [...new Set([m.id, m.canonical_id, m.short_id, short, m.name, m.display_name, `${family} ${quant}`.trim()].filter(Boolean))];
+}
+
+/** 兼容 canonical id、去掉 local- 的短名、显示名和“家族 + 量化”组合。 */
+function resolveApiModel(models, wanted) {
+  const raw = String(wanted || '').trim();
+  if (!raw) return null;
+  const exact = models.find((m) => m.id === raw || m.canonical_id === raw || m.short_id === raw || m.name === raw || m.display_name === raw);
+  if (exact) return exact;
+  const lower = normalizeModelName(raw);
+  return models.find((m) => modelAliases(m).some((a) => normalizeModelName(a) === lower)) || null;
 }
 
 function safeEqual(a, b) {
@@ -141,6 +171,45 @@ async function proxy(req, res, cfg) {
   req.pipe(upstream);
 }
 
+async function proxyChat(req, res, cfg) {
+  let body;
+  try {
+    body = await readBody(req, 32 * 1024 * 1024);
+  } catch (e) {
+    return json(res, 400, { error: { message: e.message, type: 'invalid_request_body' } }, cfg);
+  }
+  // Harness 自定义模型可能把显示名（带 ·）直接当 model 发过来；先换成 canonical id，
+  // 否则内部网关只认 local-* 和短名，会返回 404。
+  const hit = resolveApiModel(modelList(cfg), body.model);
+  if (hit) body.model = hit.canonical_id;
+  return forwardJson(req, res, cfg, body);
+}
+
+async function forwardJson(req, res, cfg, body) {
+  const port = gatewayPort();
+  if (!port) return json(res, 503, { error: { message: '内部网关未启动，请先在插件里重启网关', type: 'gateway_down' } }, cfg);
+  const text = JSON.stringify(body);
+  const upstream = http.request({
+    host: '127.0.0.1',
+    port,
+    path: req.url,
+    method: req.method,
+    headers: {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(text),
+      accept: req.headers.accept || 'application/json',
+    },
+  }, (up) => {
+    res.writeHead(up.statusCode || 502, { ...up.headers, ...corsHeaders(cfg) });
+    up.pipe(res);
+  });
+  upstream.on('error', (e) => {
+    if (!res.headersSent) json(res, 502, { error: { message: '转发失败：' + e.message, type: 'gateway_error' } }, cfg);
+    else res.end();
+  });
+  upstream.end(text);
+}
+
 async function fetchOpenAI(cfg, pathname, body) {
   const port = gatewayPort();
   if (!port) throw new Error('内部网关未启动，请先在插件里重启网关');
@@ -157,10 +226,9 @@ async function fetchOpenAI(cfg, pathname, body) {
 async function ollamaChat(req, res, cfg) {
   const body = await readBody(req);
   const models = modelList(cfg);
-  const model = body.model && models.some((m) => m.id === body.model || m.id.endsWith(body.model))
-    ? body.model
-    : (models[0] && models[0].id) || body.model;
-  if (!model) return json(res, 503, { error: '还没有下载或导入本地模型' }, cfg);
+  const hit = resolveApiModel(models, body.model) || (!body.model ? models[0] : null);
+  if (!hit) return json(res, 404, { error: 'model not found' }, cfg);
+  const model = hit.canonical_id;
   const payload = {
     model,
     messages: Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: body.prompt || '' }],
@@ -240,7 +308,9 @@ async function ollamaGenerate(req, res, cfg) {
   const prompt = String(body.prompt || body.raw || '').trim();
   if (!prompt) return json(res, 400, { error: 'prompt 不能为空' }, cfg);
   const models = modelList(cfg);
-  const model = body.model || (models[0] && models[0].id);
+  const hit = resolveApiModel(models, body.model) || (!body.model ? models[0] : null);
+  if (!hit) return json(res, 404, { error: 'model not found' }, cfg);
+  const model = hit.canonical_id;
   const result = await fetchOpenAI(cfg, '/v1/chat/completions', {
     model,
     messages: [{ role: 'user', content: prompt }],
@@ -307,7 +377,7 @@ async function handle(req, res) {
     }
     if (pathname === '/api/show') {
       const body = await readBody(req);
-      const m = modelList(cfg).find((x) => x.id === body.model || x.id.endsWith(String(body.model || '')));
+      const m = resolveApiModel(modelList(cfg), body.model);
       if (!m) return json(res, 404, { error: 'model not found' }, cfg);
       return json(res, 200, {
         modelfile: '# local gguf',
@@ -323,27 +393,42 @@ async function handle(req, res) {
       return json(res, 501, { error: '本地 llama.cpp 当前没有加载 embedding 模型' }, cfg);
     }
     if (req.method === 'GET' && pathname === '/v1/models') {
-      return json(res, 200, { object: 'list', data: modelList(cfg).map(({ id, object, created, owned_by, name }) => ({ id, object, created, owned_by, name })) }, cfg);
+      return json(res, 200, { object: 'list', data: modelList(cfg).map(({ id, canonical_id, object, created, owned_by, name, short_id, display_name }) => ({ id, canonical_id, object, created, owned_by, name, short_id, display_name })) }, cfg);
     }
     if (req.method === 'GET' && pathname.startsWith('/v1/models/')) {
       const id = decodeURIComponent(pathname.slice('/v1/models/'.length));
-      const m = modelList(cfg).find((x) => x.id === id);
+      const m = resolveApiModel(modelList(cfg), id);
       if (!m) return json(res, 404, { error: { message: 'model not found', type: 'invalid_request_error' } }, cfg);
       return json(res, 200, m, cfg);
     }
     if (req.method === 'POST' && pathname === '/v1/images/generations') {
-      return json(res, 503, {
-        error: {
-          message: '生图/生视频模型由插件的「媒体模型」页下载到本地目录；当前对外 API 只提供文本推理，媒体生成接口尚未接入。',
-          type: 'media_backend_required',
-        },
-      }, cfg);
+      try {
+        const body = await readBody(req, 2 * 1024 * 1024);
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) return json(res, 400, { error: { message: 'prompt is required', type: 'invalid_request_error' } }, cfg);
+        const size = String(body.size || '512x512').toLowerCase().split('x');
+        const out = await generateMedia(cfg, {
+          mode: 'image', prompt,
+          width: Number(size[0]) || 512, height: Number(size[1]) || 512,
+          steps: Number(body.steps) || 4,
+        });
+        const file = mediaOutputPath(out.name);
+        if (!file) throw new Error('生成文件不存在');
+        const b64 = fs.readFileSync(file).toString('base64');
+        return json(res, 200, {
+          created: Math.floor(Date.now() / 1000),
+          data: [{ b64_json: b64, revised_prompt: prompt }],
+          model: 'sd-turbo-local',
+        }, cfg);
+      } catch (e) {
+        return json(res, 500, { error: { message: e.message, type: 'local_media_error' } }, cfg);
+      }
     }
     if (req.method === 'POST' && pathname === '/v1/videos/generations') {
-      return json(res, 503, { error: { message: '生视频模型已由插件管理本地权重；当前对外 API 只提供文本推理，媒体生成接口尚未接入。', type: 'media_backend_required' } }, cfg);
+      return json(res, 503, { error: { message: '本地视频生成请在 Harness 对话框选择「本地视频」模型使用；对外 API 暂只开放图片生成。', type: 'media_backend_required' } }, cfg);
     }
     if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/chat/completions' || pathname === '/v1/completions')) {
-      return await proxy(req, res, cfg);
+      return await proxyChat(req, res, cfg);
     }
     return json(res, 404, { error: { message: 'not found', type: 'invalid_request_url' } }, cfg);
   } finally {
