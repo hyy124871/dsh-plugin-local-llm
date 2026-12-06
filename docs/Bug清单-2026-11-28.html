@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dsh-plugin-local-llm Bug 清单与修复方案</title>
+<style>
+  :root {
+    --ink: #1b1b1b;
+    --muted: #5f6b7a;
+    --line: #d5dbe3;
+    --brand: #0b5fa5;
+    --brand-soft: #eef4fa;
+    --code-bg: #f4f6f8;
+  }
+  body {
+    font-family: "宋体", serif;
+    font-size: 10.5pt;
+    line-height: 1.6;
+    color: var(--ink);
+  }
+  h1 {
+    font-family: "黑体", sans-serif;
+    font-size: 17pt;
+    color: var(--brand);
+    margin-top: 18pt;
+    margin-bottom: 8pt;
+  }
+  h2 {
+    font-family: "黑体", sans-serif;
+    font-size: 12.5pt;
+    color: #14395c;
+    margin-top: 14pt;
+    margin-bottom: 5pt;
+  }
+  p {
+    margin-top: 3pt;
+    margin-bottom: 5pt;
+    text-align: justify;
+  }
+  .meta {
+    color: var(--muted);
+    font-size: 9.5pt;
+  }
+  .lead {
+    font-size: 11pt;
+    color: #33404f;
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin-top: 6pt;
+    margin-bottom: 9pt;
+    font-size: 9pt;
+  }
+  th {
+    background-color: var(--brand-soft);
+    font-family: "黑体", sans-serif;
+    font-size: 9pt;
+    color: #14395c;
+    border: 1px solid var(--line);
+    padding: 5pt 6pt;
+    text-align: left;
+  }
+  td {
+    border: 1px solid var(--line);
+    padding: 5pt 6pt;
+    vertical-align: top;
+  }
+  pre {
+    font-family: "Consolas", monospace;
+    font-size: 8.4pt;
+    line-height: 1.42;
+    background-color: var(--code-bg);
+    color: #1f2933;
+    padding: 7pt 9pt;
+    margin-top: 4pt;
+    margin-bottom: 7pt;
+  }
+  code {
+    font-family: "Consolas", monospace;
+    font-size: 8.8pt;
+    color: #0f4c81;
+  }
+  ul, ol {
+    margin-top: 3pt;
+    margin-bottom: 5pt;
+  }
+  li {
+    margin-bottom: 2pt;
+  }
+  .loc {
+    font-family: "Consolas", monospace;
+    font-size: 8.8pt;
+    color: #7a5a00;
+  }
+  .code-line {
+    font-family: "Consolas", monospace;
+    font-size: 8.4pt;
+    line-height: 1.28;
+    margin-top: 0;
+    margin-bottom: 0;
+    background-color: #f4f6f8;
+    text-align: left;
+  }
+  .cover-title {
+    font-family: "黑体", sans-serif;
+    font-size: 25pt;
+    color: #0d3f6b;
+    margin-top: 96pt;
+    margin-bottom: 6pt;
+  }
+  .cover-sub {
+    font-size: 12pt;
+    color: #46617c;
+    margin-bottom: 26pt;
+  }
+  .cover-tag {
+    font-size: 9.5pt;
+    color: var(--muted);
+    margin-bottom: 56pt;
+  }
+  @page {
+    @bottom-center { content: counter(page) " / " counter(pages); }
+    @top-right { content: string(chapter); }
+  }
+  @page cover {
+    @bottom-center { content: none; }
+    @top-right { content: none; }
+  }
+  section[role=cover] { page: cover; }
+  h1 { string-set: chapter content(text); }
+</style>
+</head>
+<body>
+
+<section role="cover">
+  <p class="cover-title">Bug 清单<br>与修复方案</p>
+  <p class="cover-sub">dsh-plugin-local-llm · 18 条缺陷的位置、证据与改法</p>
+  <p class="cover-tag">版本对象 1.0.0-internal · 快照 20261128-codegen · 审查日期 2026-11-28</p>
+
+  <table>
+    <thead>
+      <tr><th style="width:22%">项</th><th>内容</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>审查对象</td><td>dsh-plugin-local-llm@1.0.0-internal（20261128-codegen 快照）</td></tr>
+      <tr><td>源码位置</td><td>C:/Users/黄奕阳/DoubaoWork/chats/2026-11-21/new-chat/dsh-plugin-local-llm</td></tr>
+      <tr><td>运行时基线</td><td>内置 llama-server 1.0.0-dev build 12606 (e412c6f46)</td></tr>
+      <tr><td>审查方法</td><td>src/ 21 个模块静态走查 + 15 组纯函数实测（Node 22 直接 import）+ --help 与接口实测</td></tr>
+      <tr><td>结论</td><td>18 条：P0 六条、P1 七条、P2 五条</td></tr>
+    </tbody>
+  </table>
+
+  <div data-component="callout" data-variant="warning">
+    <div class="callout-content">
+      <p><strong>六条 P0 的共同特征：</strong>配置看起来正确、界面开关也在，但功能实际不生效，或者换一台机器必然失败。这类问题不报错，只让人以为「本地模型就这样」，是最难自查的一类。</p>
+    </div>
+  </div>
+</section>
+
+<section role="body" data-page-restart="1">
+  <h1>一、摘要</h1>
+
+  <table>
+    <thead>
+      <tr><th style="width:12%">级别</th><th style="width:10%">条数</th><th>判定标准</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>P0</td><td>6</td><td>功能静默失效、换机必失败、声明与能力不符</td></tr>
+      <tr><td>P1</td><td>7</td><td>行为错误、指标失真、边界必现失败</td></tr>
+      <tr><td>P2</td><td>5</td><td>误判、残留、语义冲突、文档与实现不一致</td></tr>
+    </tbody>
+  </table>
+
+  <p><strong>建议修复顺序：</strong>1 → 2 → 3 → 4（半天，四条都是改一个参数或一个函数就恢复），接着 5 → 6（推荐档全错，会误导用户选错量化），再 7、8（影响日常可信度），其余穿插。</p>
+
+  <h1>二、P0 缺陷</h1>
+
+  <h2>P0-1 投机解码：参数齐全，但从不生效</h2>
+
+  <p class="loc">src/runtime.mjs:946-956</p>
+
+  <p><strong>现象。</strong>开启投机解码后，启动参数里出现了草稿模型与草稿层数（<code>-md</code>、<code>--spec-draft-ngl</code>、<code>--spec-draft-n-max</code>、<code>--spec-draft-n-min</code>），但全仓搜不到 <code>--spec-type</code>。build 12606 的默认值是 <code>--spec-type none</code>，因此草稿模型虽被加载，却不参与解码。</p>
+
+  <p><strong>实测证据。</strong></p>
+
+  <p class="code-line">$ llama-server --spec-type draft</p>
+<p class="code-line">error while handling argument "--spec-type": unknown speculative type: draft</p>
+<p class="code-line">--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,</p>
+<p class="code-line">            draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,</p>
+<p class="code-line">            ngram-mod,ngram-cache</p>
+
+  <p>注意：没有 <code>draft</code> 这个类型名，普通草稿模型对应的是 <code>draft-simple</code>。</p>
+
+  <p><strong>影响。</strong>用户开启后测到的速度波动来自噪声，无法归因；<code>settings.mjs:85</code> 注释「实测 8.9 → 8.5 tok/s，收益为负」这个结论，很可能是在未真正启用的情况下得出的。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">// settings.runtime.specType: off | draft-simple | ngram-mod，默认 off</p>
+<p class="code-line">const specType = String(cfg.runtime.specType || 'off');</p>
+<p class="code-line">if (specType === 'draft-simple' &amp;&amp; draftPath) {</p>
+<p class="code-line">  args.push('--spec-type', 'draft-simple');</p>
+<p class="code-line">  args.push('--spec-draft-model', draftPath);</p>
+<p class="code-line">  args.push('--spec-draft-ngl', String(draftNgl));</p>
+<p class="code-line">  args.push('--spec-draft-n-max', String(draftMax));</p>
+<p class="code-line">  args.push('--spec-draft-n-min', String(draftMin));</p>
+<p class="code-line">}</p>
+
+  <p>同时清理 <code>runtime.mjs:1065-1066</code> 里针对旧参数的去重逻辑，改为按 <code>--spec-type</code> 整体替换。</p>
+
+  <p><strong>验证。</strong><code>curl /metrics | grep spec_decode_num_drafts_total</code>，开启后应大于 0。不能用 <code>/props</code> 的 <code>speculative.types</code> 判断——实测该字段恒为 <code>none</code>。</p>
+
+  <h2>P0-2 视频帧数不满足 H3 约束</h2>
+
+  <p class="loc">src/media-engine.mjs:524</p>
+
+  <p><strong>现象。</strong>帧数只做了区间裁剪（<code>Math.max(8, Math.min(96, frames))</code>），没有做整除校正。H3 架构要求 <code>(N-5) % 17 == 0</code>，合法帧数是 5、22、39、56、73、90。用户传 24 帧时 <code>(24-5)=19</code>，不整除。</p>
+
+  <p><strong>影响。</strong>默认 22 帧可用（<code>22-5=17</code>），所以自测容易通过；一旦用户在面板上调帧数就失败，表现可能是直接报错，也可能是产出时长错误或黑帧。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">function fitH3Frames(n) {</p>
+<p class="code-line">  const v = Math.max(5, Math.min(90, Number(n) || 22));</p>
+<p class="code-line">  return 5 + Math.round((v - 5) / 17) * 17;   // 吸附到 5/22/39/56/73/90</p>
+<p class="code-line">}</p>
+<p class="code-line">const frames = fam.arch === 'minimax-h3'</p>
+<p class="code-line">  ? fitH3Frames(body.frames)</p>
+<p class="code-line">  : Math.max(8, Math.min(96, Number(body.frames) || mediaDefaultFrames(fam)));</p>
+
+  <p>同时把面板上的帧数控件对 H3 改成下拉枚举，避免用户输入非法值。</p>
+
+  <p><strong>验证。</strong><code>frames=24</code> 吸附为 22，<code>frames=40</code> 吸附为 39，<code>frames=90</code> 不变。</p>
+
+  <h2>P0-3 ffmpeg 路径写死开发者本机</h2>
+
+  <p class="loc">src/media-engine.mjs:57-70</p>
+
+  <p><strong>现象。</strong><code>ffmpegPath()</code> 硬编码了三个本机路径，包括 <code>D:\Loomy\resources\...</code> 与 <code>D:\桌面\动画生成-v1.2.0...</code>。</p>
+
+  <p><strong>影响。</strong>除开发机外的任何环境都找不到 ffmpeg，视频合成必失败，且错误信息只有「ffmpeg 不存在」，用户无从下手。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">function ffmpegPath(cfg) {</p>
+<p class="code-line">  const candidates = [];</p>
+<p class="code-line">  if (cfg.media?.ffmpegPath) candidates.push(expandHome(cfg.media.ffmpegPath));</p>
+<p class="code-line">  try { candidates.push(require('ffmpeg-static')); } catch { /* 未安装则跳过 */ }</p>
+<p class="code-line">  candidates.push('ffmpeg', 'ffmpeg.exe');                 // 交给 PATH</p>
+<p class="code-line">  for (const p of candidates) if (p &amp;&amp; (exists(p) || p === 'ffmpeg')) return p;</p>
+<p class="code-line">  return '';</p>
+<p class="code-line">}</p>
+
+  <p>三者都没有时，再提供「一键下载 ffmpeg（约 80MB）」到 <code>media/runtime/ffmpeg</code>，落盘后校验 sha256。</p>
+
+  <p><strong>验证。</strong>在无 D 盘的机器上，视频合成能自动获取 ffmpeg 并出片。</p>
+
+  <h2>P0-4 视觉能力虚标</h2>
+
+  <p class="loc">src/capabilities.mjs:28；download.mjs:568；importer.mjs:11；catalog-update.mjs:15</p>
+
+  <p><strong>现象。</strong>能力判定靠模型名正则（含 <code>vl|vision|视觉|多模态|mmproj</code> 即判为视觉模型），但下载、导入、目录更新三条链路全部排除视觉投影（<code>SKIP /(mmproj|...)/</code>）。<code>capabilities.mjs:49</code> 自己也写着「需要 mmproj 视觉投影权重，当前插件仅启用文本部分」。</p>
+
+  <p><strong>实测。</strong><code>capabilitiesFor({ name: 'Kimi-VL A3B', paramsB: 16 })</code> 返回 <code>supportsVision: true</code> 与 <code>visionNote: '…当前插件仅启用文本部分'</code>，两个字段自相矛盾。</p>
+
+  <p><strong>影响。</strong>Harness 拿到 <code>supportsVision: true</code> 会按多模态发送图片，本地服务端只能拿到文本，用户看到「模型答非所问」或 400。</p>
+
+  <p><strong>解决方法。</strong>短期改为按投影文件是否存在判定：</p>
+
+  <p class="code-line">const supportsVision = Boolean(rec.mmprojPath &amp;&amp; fs.existsSync(rec.mmprojPath));</p>
+
+  <p>长期接入 <code>--mmproj</code> 后，改由 <code>/props.modalities.vision</code> 决定（该字段实测存在且准确）。</p>
+
+  <p><strong>验证。</strong>Kimi-VL 模型卡显示「视觉：未启用（缺少 mmproj）」，而不是「支持」。</p>
+
+  <h2>P0-5 KV 估算高估四到八倍</h2>
+
+  <p class="loc">src/supply.mjs:27-32</p>
+
+  <p><strong>现象。</strong>公式为 <code>2 * blocks * heads * headDim * ctx * bytes</code>，其中 <code>heads</code> 取的是 attention 头数（16/24/32）。KV 缓存只与 KV 头数有关，Qwen3 系普遍使用 GQA，KV 头通常 4–8，因此高估 4–8 倍；滑动窗口模型（Spark 系）还要按窗口折减，这里完全没算。</p>
+
+  <p><strong>实测。</strong></p>
+
+  <p class="code-line">estimateKvGB(1.7, 1048576, 'q4_0') = 94.5 GB      # README 记录真实约 3.9GB</p>
+<p class="code-line">estimateKvGB(2,   65536,    'f16') = 21 GB</p>
+
+  <p><strong>影响。</strong>供给层三档（质量/均衡/省显存）的 <code>vramGB</code> 全部虚高，<code>gpuFit</code> 恒为 false，推荐档判定随之失效（见 P0-6）。用户看到「1M 上下文要 94GB 显存」，会误以为模型不可用。</p>
+
+  <p><strong>解决方法。</strong>优先从 GGUF 元数据取真实层数、KV 头数与滑窗长度：</p>
+
+  <p class="code-line">function estimateKvGB(meta, ctx, kvCache = 'q4_0') {</p>
+<p class="code-line">  const blocks  = Number(meta.blockCount) || 28;</p>
+<p class="code-line">  const kvHeads = Number(meta.headCountKv)</p>
+<p class="code-line">    || Math.max(1, Math.round((Number(meta.headCount) || 24) / 4));</p>
+<p class="code-line">  const headDim = Number(meta.headDim) || 128;</p>
+<p class="code-line">  const window  = Number(meta.slidingWindow) || 0;</p>
+<p class="code-line">  const effectiveCtx = window &gt; 0 ? Math.min(ctx, window) : ctx;   // 滑窗折减</p>
+<p class="code-line">  return gb(2 * blocks * kvHeads * headDim * Math.max(512, effectiveCtx)</p>
+<p class="code-line">            * kvBytesPer(kvCache) / 1073741824);</p>
+<p class="code-line">}</p>
+
+  <p><strong>验证。</strong><code>estimateKvGB(1.7, 1048576, 'q4_0')</code> 应落在 3–5GB；<code>estimateKvGB(2, 65536, 'f16')</code> 应落在 1.5–2.5GB。</p>
+
+  <h2>P0-6 推荐档与 README 承诺不符</h2>
+
+  <p class="loc">src/supply.mjs:71</p>
+
+  <p><strong>现象。</strong><code>recommended = profiles.find(gpuFit) || profiles.find(ramFit) || profiles[2]</code>。档位顺序是 quality → balanced → lean，<code>find(ramFit)</code> 命中最靠前的 balanced，于是 2GB 显存机器推荐「均衡 64K」。</p>
+
+  <p><strong>实测输出</strong>（2GB 显存 / 2B 模型 / 64K 请求）：</p>
+
+  <p class="code-line">quality : ctx 65536, kv f16 , vram 23.8GB, gpuFit false, ramFit false</p>
+<p class="code-line">balanced: ctx 65536, kv q4_0, vram  8.4GB, gpuFit false, ramFit true   &lt;-- 被推荐</p>
+<p class="code-line">lean    : ctx 16384, kv q4_0, vram  3.8GB, gpuFit false, ramFit true</p>
+
+  <p>README 却写着「2GB 显存机器会明确推荐 16K + q4_0」。</p>
+
+  <p><strong>影响。</strong>用户按推荐配置启动，权重 + KV 全走内存（<code>ngl: 0</code>），速度远低于预期。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">const recommended = profiles.find((x) =&gt; x.gpuFit)</p>
+<p class="code-line">  || [...profiles].filter((x) =&gt; x.ramFit).sort((a, b) =&gt; a.vramGB - b.vramGB)[0]</p>
+<p class="code-line">  || profiles[2];</p>
+<p class="code-line">// note 里明确写「全部层走内存（CPU 推理）」</p>
+
+  <p>即：没有能进显存的档时，选<strong>总占用最小</strong>的那一档，而不是顺序最靠前的那一档。</p>
+
+  <p><strong>验证。</strong>2GB 显存档应推荐 <code>lean / 16K / q4_0</code>，且 note 含「CPU 推理」。</p>
+
+  <h1>三、P1 缺陷</h1>
+
+  <h2>P1-7 上下文裁剪会切断工具回合</h2>
+
+  <p class="loc">src/gateway.mjs 约 490 行</p>
+
+  <p><strong>现象。</strong><code>kept</code> 循环从尾部按字符累加，一旦超限就停。断点若落在 <code>assistant(tool_calls)</code> 与紧随的 <code>tool</code> 之间，保留下来的是「没有前置 tool_calls 的 tool 消息」。</p>
+
+  <p><strong>影响。</strong>llama.cpp 对孤儿 <code>tool</code> 消息通常返回 400，或在模板渲染时忽略该条导致模型丢失工具结果。表现是「多轮工具调用时好时坏」，只在长会话触发。</p>
+
+  <p><strong>解决方法。</strong>把「assistant(tool_calls) + 连续 tool 消息」视为不可分单元，以单元为单位累加；单元超限则整组丢弃并计数。</p>
+
+  <p class="code-line">function toUnits(messages) {</p>
+<p class="code-line">  const units = [];</p>
+<p class="code-line">  for (let i = 0; i &lt; messages.length; i += 1) {</p>
+<p class="code-line">    const m = messages[i];</p>
+<p class="code-line">    if (m.role === 'assistant' &amp;&amp; Array.isArray(m.tool_calls) &amp;&amp; m.tool_calls.length) {</p>
+<p class="code-line">      const group = [m];</p>
+<p class="code-line">      while (messages[i + 1] &amp;&amp; messages[i + 1].role === 'tool') group.push(messages[++i]);</p>
+<p class="code-line">      units.push(group);</p>
+<p class="code-line">    } else if (m.role === 'tool') {</p>
+<p class="code-line">      // 没有前置 tool_calls 的孤儿直接丢弃</p>
+<p class="code-line">    } else {</p>
+<p class="code-line">      units.push([m]);</p>
+<p class="code-line">    }</p>
+<p class="code-line">  }</p>
+<p class="code-line">  return units;</p>
+<p class="code-line">}</p>
+
+  <p><strong>验证。</strong>构造 <code>[user, assistant(tool_calls), tool, user]</code> 且字符超限，断言输出中不存在「tool 前一条不是 tool_calls」的序列。</p>
+
+  <h2>P1-8 TTFT 打点早于首个 token</h2>
+
+  <p class="loc">src/gateway.mjs:703（writeHead 在 712 行）</p>
+
+  <p><strong>现象。</strong><code>fetch</code> 的 resolve 时机是响应头到达，不是首个 token 生成。代码在 <code>writeHead</code> 之前调用 <code>metrics.markFirstToken()</code>，把响应头时间当成了 TTFT。</p>
+
+  <p><strong>影响。</strong>性能页 TTFT 系统性偏低，长 prompt 的 prefill 耗时全被漏掉。用户据此判断「首字很快」，与实际打字机体验不符。</p>
+
+  <p><strong>解决方法。</strong>在 SSE 旁路里检测首个含内容的 delta：</p>
+
+  <p class="code-line">let firstToken = false;</p>
+<p class="code-line">const tap = new Transform({</p>
+<p class="code-line">  transform(chunk, _enc, cb) {</p>
+<p class="code-line">    if (!firstToken &amp;&amp; /"delta"\s*:\s*\{[^}]*"(content|reasoning_content)"\s*:\s*"[^"]/</p>
+<p class="code-line">        .test(chunk.toString('utf8'))) {</p>
+<p class="code-line">      firstToken = true;</p>
+<p class="code-line">      metrics.markFirstToken(meta.metricId);</p>
+<p class="code-line">    }</p>
+<p class="code-line">    cb(null, chunk);</p>
+<p class="code-line">  },</p>
+<p class="code-line">});</p>
+<p class="code-line">await pipeline(Readable.fromWeb(upstream.body), tap, res);</p>
+
+  <p><strong>验证。</strong>同一请求下，网关 <code>ttftMs</code> 与服务端 <code>prompt_tokens_seconds</code> 差值应在 100ms 内。</p>
+
+  <h2>P1-9 SSE 统计会整条缓冲进内存</h2>
+
+  <p class="loc">src/gateway.mjs:704</p>
+
+  <p><strong>现象。</strong><code>observeUpstream(upstream.clone())</code> 内部执行 <code>await upstream.text()</code>，把整条 SSE 读成字符串后再正则。长回复会在内存里留两份完整响应，且 clone 的 tee 会与主链路争抢背压。</p>
+
+  <p><strong>影响。</strong>长回复内存峰值翻倍、首字节延迟被拖慢；极大回复（32K token）可能触发 GC 抖动。</p>
+
+  <p><strong>解决方法。</strong>与 P1-8 合并：用一个 Transform 旁路同时做「首 token 打点 + usage 累加」，不缓存全文。</p>
+
+  <p class="code-line">let contentChars = 0, usage = null;</p>
+<p class="code-line">// transform 内：</p>
+<p class="code-line">if (line.startsWith('data:')) {</p>
+<p class="code-line">  const obj = safeJson(line.slice(5));</p>
+<p class="code-line">  if (obj?.usage) usage = obj.usage;</p>
+<p class="code-line">  contentChars += obj?.choices?.[0]?.delta?.content?.length || 0;</p>
+<p class="code-line">}</p>
+<p class="code-line">// completionTokens 优先用 usage，缺失时用 contentChars 估算</p>
+
+  <p><strong>验证。</strong>发送一次 4K token 输出，进程 RSS 增量应小于 100MB。</p>
+
+  <h2>P1-10 输出预算未扣输入，必然超窗</h2>
+
+  <p class="loc">src/gateway.mjs:371-378</p>
+
+  <p><strong>现象。</strong>两处问题：一是 <code>ctx = Math.max(4096, st.ctx)</code> 把小模型的真实上下文抬高了；二是 <code>hardLimit</code> 只看 ctx 的四分之一，没有减去已用 token。ctx=4096、输入 3500 token 时输出仍给 2048，总量 5548 超过 4096。</p>
+
+  <p><strong>影响。</strong>触发 <code>CTX_OVERFLOW</code>，用户看到「上下文超出窗口」，实际是插件自己算错了预算。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">const ctx  = Number(st.ctx) || 8192;                       // 不再抬高</p>
+<p class="code-line">const used = Number(decision.estimatedTokens) || 0;</p>
+<p class="code-line">const room = Math.max(256, ctx - used - 256);              // 留 256 给模板与停止符</p>
+<p class="code-line">const hardLimit = Math.min(originalChars &gt; threshold ? leanCap : normalCap, room);</p>
+<p class="code-line">payload.max_tokens = askedTokens &gt; 0 ? Math.min(askedTokens, hardLimit) : hardLimit;</p>
+
+  <p><strong>验证。</strong>构造 3500 token 输入 + ctx=4096 的请求，<code>max_tokens</code> 应被压到 ≤ 340，且请求成功。</p>
+
+  <h2>P1-11 自更新对当前版本永久失效</h2>
+
+  <p class="loc">src/self-update.mjs:53-62</p>
+
+  <p><strong>现象。</strong><code>versionParts</code> 解析出了 <code>pre</code> 段，但 <code>newerVersion</code> 在三段相等后直接 <code>return false</code>，注释写着「带预发布后缀的版本不主动推送」。当前版本是 <code>1.0.0-internal</code>，因此任何 <code>1.0.0-internal.*</code> 的新包都判定为「已是最新」。</p>
+
+  <p><strong>影响。</strong>本地内测无法通过自更新分发；用户只能手动换包，且无法判断新旧。</p>
+
+  <p><strong>解决方法。</strong>补 pre 段比较，并把版本号改成可排序形式（<code>1.0.0-internal.20261128.1930</code>）。</p>
+
+  <p class="code-line">function comparePre(a, b) {</p>
+<p class="code-line">  if (!a &amp;&amp; !b) return 0;</p>
+<p class="code-line">  if (!a) return 1;          // 1.0.0 &gt; 1.0.0-internal</p>
+<p class="code-line">  if (!b) return -1;</p>
+<p class="code-line">  const pa = a.split('.'), pb = b.split('.');</p>
+<p class="code-line">  for (let i = 0; i &lt; Math.max(pa.length, pb.length); i += 1) {</p>
+<p class="code-line">    const x = pa[i], y = pb[i];</p>
+<p class="code-line">    if (x === undefined) return -1;</p>
+<p class="code-line">    if (y === undefined) return 1;</p>
+<p class="code-line">    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);</p>
+<p class="code-line">    if (nx &amp;&amp; ny) { if (Number(x) !== Number(y)) return Number(x) - Number(y); }</p>
+<p class="code-line">    else if (x !== y) return x &lt; y ? -1 : 1;</p>
+<p class="code-line">  }</p>
+<p class="code-line">  return 0;</p>
+<p class="code-line">}</p>
+<p class="code-line">// newerVersion 末尾：return comparePre(a.pre, b.pre) &gt; 0;</p>
+
+  <p><strong>验证。</strong>清单返回 <code>1.0.0-internal.20261129.1200</code> 时面板显示「可更新」；返回同版本显示「已是最新」。</p>
+
+  <h2>P1-12 C 语言识别不到</h2>
+
+  <p class="loc">src/codegen.mjs:10</p>
+
+  <p><strong>现象。</strong>C 的正则只认「c语言」「c 语言」「gcc」。实测 <code>detectLanguage('写个 C 程序')</code> 返回 <code>{'id':'text','ext':'.txt'}</code>。</p>
+
+  <p><strong>影响。</strong>用户说「用 C 写个程序」时保存为 <code>.txt</code> 而不是 <code>.c</code>；「C 代码」「C 实现」同样不识别。README 声明支持 C。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">{ id: 'c', label: 'C', ext: '.c', fence: 'c',</p>
+<p class="code-line">  re: /(c\s*语言|c\s*程序|c\s*代码|\.c\b|gcc\b)(?!\+\+)/i },</p>
+
+  <p>判定顺序保持 cpp、csharp 在 c 之前；负向断言 <code>(?!\+\+)</code> 避免命中 <code>c++</code>。</p>
+
+  <p><strong>验证。</strong><code>detectLanguage('写个 C 程序').id === 'c'</code>，且 <code>detectLanguage('c++ 程序').id === 'cpp'</code>。</p>
+
+  <h2>P1-13 JSON Schema 校验对未实现关键字静默放行</h2>
+
+  <p class="loc">src/supply.mjs validateJsonSchema</p>
+
+  <p><strong>现象。</strong>实现只覆盖 <code>type</code>、<code>properties</code>、<code>required</code>、<code>items</code>、<code>additionalProperties</code>。遇到 <code>oneOf</code> / <code>anyOf</code> / <code>$ref</code> 直接跳过，返回 <code>ok: true</code>。</p>
+
+  <p><strong>实测。</strong></p>
+
+  <p class="code-line">validateJsonSchema({ a: true }, { oneOf: [{type:'string'},{type:'number'}] })</p>
+<p class="code-line">  =&gt; {"ok":true,"errors":[]}          // 应当失败</p>
+<p class="code-line">validateJsonSchema({ a: 1 }, { $ref: '#/x' })</p>
+<p class="code-line">  =&gt; {"ok":true,"errors":[]}          // 未解析应报「不支持」</p>
+
+  <p><strong>影响。</strong>工具桥声称「严格校验」，实际对常见 schema 关键字完全不校验。模型返回不合规结构也判为通过，下游 Harness 拿到脏数据。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">const UNSUPPORTED = ['$ref', 'oneOf', 'anyOf', 'allOf', 'not', 'if', 'patternProperties'];</p>
+<p class="code-line">for (const k of UNSUPPORTED) {</p>
+<p class="code-line">  if (schema &amp;&amp; Object.prototype.hasOwnProperty.call(schema, k)) {</p>
+<p class="code-line">    return { ok: true, supported: false, errors: [`未实现的关键字 ${k}，已跳过校验`] };</p>
+<p class="code-line">  }</p>
+<p class="code-line">}</p>
+
+  <p>返回 <code>supported: false</code>，让调用方决定降级信任还是拒绝；不要伪装成校验通过。</p>
+
+  <p><strong>验证。</strong>上面两例应返回 <code>supported: false</code>，UI 标注「该 schema 未完全校验」。</p>
+
+  <h1>四、P2 缺陷</h1>
+
+  <h2>P2-14 语言识别把常用英文单词当语言</h2>
+
+  <p class="loc">src/codegen.mjs:13</p>
+
+  <p><strong>现象。</strong>Go 的正则是 <code>/\b(golang|go语言|go 语言|\bgo\b)\b/i</code>，实测 <code>detectLanguage('请帮我 go to the store 买点东西')</code> 返回 Go。同类问题：<code>r</code> 的正则 <code>\br\b</code> 会把单字母 r 当 R 语言。</p>
+
+  <p><strong>影响。</strong>目前 <code>isCodeRequest</code> 还有「动作词 + 代码名词」的门槛挡住大部分误触发，危害有限；但「写个脚本 go to 那个目录」这类句子会生成 <code>.go</code> 文件。</p>
+
+  <p><strong>解决方法。</strong>单字母与常用词必须与代码名词同现：</p>
+
+  <p class="code-line">{ id: 'go', re: /(golang|go\s*语言|写个\s*go|go\s*(程序|代码|脚本|函数))/i },</p>
+<p class="code-line">{ id: 'r',  re: /(r\s*语言|写个\s*r\b|r\s*(脚本|代码|统计脚本))/i },</p>
+
+  <p><strong>验证。</strong><code>detectLanguage('go to the store').id === 'text'</code>；<code>detectLanguage('写个 go 程序').id === 'go'</code>。</p>
+
+  <h2>P2-15 工具调用解析残留代码围栏</h2>
+
+  <p class="loc">src/supply.mjs parseToolCalls</p>
+
+  <p><strong>现象。</strong>输入 <code>```json {…} ```</code> 时能解析出调用，但返回的 <code>text</code> 残留 <code>"```json"</code>。若这段 text 被当作模型回复回显，用户会看到孤立的反引号。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">text = text.replace(/```[a-z]*\n?/gi, '').replace(/```/g, '').trim();</p>
+
+  <p><strong>验证。</strong>上述输入的 <code>text</code> 应为空串。</p>
+
+  <h2>P2-16 /metrics 与 Prometheus 语义冲突</h2>
+
+  <p class="loc">src/gateway.mjs:1650</p>
+
+  <p><strong>现象。</strong>插件网关的 <code>/metrics</code> 返回自定义 JSON 快照，而 llama-server 的 <code>/metrics</code> 是标准 Prometheus 文本（实测 45 行 / 14 项指标）。同名不同义。</p>
+
+  <p><strong>影响。</strong>按 Prometheus 习惯抓取的工具会解析失败；两套指标无法合并。</p>
+
+  <p><strong>解决方法。</strong>方案 A：自建指标改名 <code>/stats</code>，<code>/metrics</code> 留给 Prometheus 文本（代理服务端输出，前缀 <code>llamacpp:</code> 改写为 <code>dsh_local_</code>）。方案 B：<code>/metrics</code> 输出 Prometheus 文本，JSON 快照挪到 <code>/stats.json</code>。推荐 A，改动最小。</p>
+
+  <p><strong>验证。</strong><code>curl /metrics | head -3</code> 应以 <code># HELP</code> 开头。</p>
+
+  <h2>P2-17 配置注释与默认值不一致</h2>
+
+  <p class="loc">src/settings.mjs:124-127</p>
+
+  <p><strong>现象。</strong>注释写「普通请求 8192，精简/压缩请求 2048」，代码是 <code>maxOutputTokens: 32768</code> 与 <code>leanMaxOutputTokens: 4096</code>。</p>
+
+  <p><strong>影响。</strong>维护者按注释理解行为会误判；用户调参时也会困惑。</p>
+
+  <p><strong>解决方法。</strong>注释改为实际值，或把值改回注释所述。建议改注释并补一句「实际生效值以字段为准，注释只说明量级」。</p>
+
+  <p><strong>验证。</strong>注释与默认值逐项一致。</p>
+
+  <h2>P2-18 输出预算下界未随上下文收缩</h2>
+
+  <p class="loc">src/gateway.mjs:378</p>
+
+  <p><strong>现象。</strong><code>Math.max(2048, …)</code> 设了硬下界 2048。当 ctx 只有 2048（部分 0.5B/1B 量化档）时，输出预算仍是 2048，等于把整个上下文都留给输出。</p>
+
+  <p><strong>影响。</strong>小上下文模型首次请求即超窗，表现为「模型无响应」。</p>
+
+  <p><strong>解决方法。</strong></p>
+
+  <p class="code-line">const floor = Math.min(2048, Math.floor(ctx * 0.4));</p>
+<p class="code-line">const hardLimit = Math.max(256, Math.min(normalCap, Math.floor(ctx / 4), floor));</p>
+
+  <p><strong>验证。</strong>ctx=2048 时 <code>max_tokens</code> 应 ≤ 819。</p>
+
+  <h1>五、修复顺序与验收</h1>
+
+  <table>
+    <thead>
+      <tr><th style="width:14%">批次</th><th style="width:38%">条目</th><th style="width:12%">耗时</th><th>验收</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>第一批</td><td>P0-1、P0-2、P0-3、P0-4</td><td>半天</td><td>各条目「验证」</td></tr>
+      <tr><td>第二批</td><td>P0-5、P0-6</td><td>半天</td><td>estimateKvGB 数值断言</td></tr>
+      <tr><td>第三批</td><td>P1-7、P1-8、P1-9</td><td>一天</td><td>工具回合用例 + TTFT 差值</td></tr>
+      <tr><td>第四批</td><td>P1-10、P1-11、P1-12、P1-13</td><td>一天</td><td>超窗用例 + 版本比较 + 语言断言</td></tr>
+      <tr><td>第五批</td><td>P2 全部</td><td>半天</td><td>各条目验证</td></tr>
+    </tbody>
+  </table>
+
+  <p>每日收工前跑三条：</p>
+
+  <p class="code-line">node -e "import('./src/index.mjs').then(()=&gt;console.log('import ok'))"</p>
+<p class="code-line">node scripts/test-supply.mjs</p>
+<p class="code-line">node scripts/test-codegen.mjs</p>
+
+  <p>建议补三个回归脚本，覆盖本次发现的纯函数缺陷：</p>
+
+  <p class="code-line">node scripts/test-kv.mjs        # P0-5 / P0-6 数值断言</p>
+<p class="code-line">node scripts/test-lang.mjs      # P1-12 / P2-14 语言识别</p>
+<p class="code-line">node scripts/test-payload.mjs   # P1-7 工具回合完整性</p>
+
+  <h1>六、附录：实测原始输出</h1>
+
+  <p>环境：Node 22.22.2，直接 import <code>src/*.mjs</code> 导出函数，无网络依赖。</p>
+
+  <p class="code-line">detect("go to the store")      =&gt; {"id":"go","label":"Go","ext":".go"}</p>
+<p class="code-line">detect("我用 R 做统计")         =&gt; {"id":"r","label":"R","ext":".r"}</p>
+<p class="code-line">detect("写个 C 程序")           =&gt; {"id":"text","label":"代码","ext":".txt"}</p>
+<p class="code-line">detect("react 组件怎么写")      =&gt; {"id":"javascript","label":"JavaScript"}</p>
+<p class="code-line">detect("帮我看看这段 Java")     =&gt; {"id":"java","label":"Java"}</p>
+<p class="code-line">&#160;</p>
+<p class="code-line">estimateKvGB(1.7, 1M, q4_0)    =&gt; 94.5</p>
+<p class="code-line">estimateKvGB(2, 64K, f16)      =&gt; 21</p>
+<p class="code-line">&#160;</p>
+<p class="code-line">profilePlan(2GB vram, 2B, 64K)</p>
+<p class="code-line">  quality : ctx 65536, kv f16 , vram 23.8, gpuFit false, ramFit false</p>
+<p class="code-line">  balanced: ctx 65536, kv q4_0, vram  8.4, gpuFit false, ramFit true</p>
+<p class="code-line">  lean    : ctx 16384, kv q4_0, vram  3.8, gpuFit false, ramFit true</p>
+<p class="code-line">  recommended = balanced</p>
+<p class="code-line">&#160;</p>
+<p class="code-line">schema oneOf(bool)             =&gt; {"ok":true,"errors":[]}</p>
+<p class="code-line">schema $ref                    =&gt; {"ok":true,"errors":[]}</p>
+<p class="code-line">schema type mismatch           =&gt; {"ok":false,"errors":["$.a 需要 string，实际 number"]}</p>
+<p class="code-line">schema nested array            =&gt; {"ok":false,"errors":["$.xs[1] 需要 number，实际 string"]}</p>
+<p class="code-line">&#160;</p>
+<p class="code-line">parseToolCalls(fence)          =&gt; {"calls":[…],"text":"```json"}</p>
+<p class="code-line">parseToolCalls(garbage)        =&gt; {"calls":[{"function":{"name":"a","arguments":"{}"}}],"text":"hello"}</p>
+<p class="code-line">&#160;</p>
+<p class="code-line">capsFor 0.8B                   =&gt; {"tools":false,"vision":false,"tier":"fast"}</p>
+<p class="code-line">capsFor kimi-vl                =&gt; {"vision":true,"note":"…仅启用文本部分","policy":"text-bridge"}</p>
+
+  <p>另：<code>llama-server --spec-type bogus</code> 实测报错并列出合法值，确认无 <code>draft</code>、只有 <code>draft-simple</code>。</p>
+</section>
+
+</body>
+</html>

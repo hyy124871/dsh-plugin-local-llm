@@ -58,12 +58,24 @@ export function defaults() {
       dir: '',
     },
     runtime: {
+      // llamacpp=常规 llama-server；diskinfer=磁盘流式引擎（权重留硬盘、arena 换入换出）。
+      engine: 'llamacpp',
       path: '',
+      // 留空时自动找插件内置 assets/runtime/diskinfer，再找桌面版 diskinfer-desktop。
+      diskinferPath: '',
+      // 0=按模型体积自动（约 10%，512MB 起）；>=64 为固定 MiB。
+      diskArenaMiB: 0,
+      // MoE 专家快路径：只读 router 选中的专家，Qwen4-35B-A3B 必须开。
+      diskMoe: true,
+      // 磁盘流式默认 64K：Qwen4 的 KV 不随上下文线性涨，但 16GB 机器仍不宜 1M。
+      diskMaxCtx: 65536,
       backend: 'auto',
       version: '',
       port: 18080,
       ctx: 1048576,
       modelContexts: {},
+      // 按模型覆盖参数：{ [modelId]: { ctx, threads, ngl, kvCache } }。
+      modelSettings: {},
       threads: 0,
       threadsBatch: 0,
       ngl: -1,
@@ -108,7 +120,48 @@ export function defaults() {
       requireKey: true,
       apiKey: newApiKey('api'),
       cors: '*',
+      // 0 = 不限额；>0 时按天统计外部 API 请求，超限返回 429。
+      dailyQuota: 0,
       lastError: '',
+    },
+    // 2.0 实验室：所有开关默认保守，未验证的能力不自动改主链路。
+    lab: {
+      hotPoolSize: 2,
+      kvDisk: true,
+      kvDiskDir: '',
+      kvDiskCapGB: 2,
+      fairness: true,
+      queueLimit: 8,
+      replay: true,
+      specAutoPair: true,
+      degradation: 'auto',
+      cpuTdpW: 0,
+      electricityPrice: 0.55,
+      cloudPricePer1k: 0.002,
+      readOnly: false,
+      wizardDone: false,
+    },
+    rag: {
+      dir: '',
+      k: 4,
+      maxChars: 2400,
+      autoInject: true,
+    },
+    repomap: {
+      dir: '',
+      enabled: false,
+      maxChars: 1800,
+    },
+    audio: {
+      whisperExe: '',
+      whisperModel: '',
+      piperExe: '',
+      piperModel: '',
+      ffmpegExe: '',
+    },
+    // 自更新 Ed25519 公钥；为空时回退旧版“只校验 sha256”。
+    selfUpdate: {
+      publicKey: '',
     },
     media: {
       // 生图/生视频权重由插件自己管理：默认落在数据目录 media/models。
@@ -124,27 +177,47 @@ export function defaults() {
       enabled: true,
       port: 18081,
       actualPort: 0,
-      // 本地小模型扛不住 Harness 标准模式约 2.7 万 token 的系统提示与工具表；
-      // 超过阈值时只保留精简系统提示和最近对话，避免 CPU 预热几十分钟。
+      // 面向大众的通用默认：不固定按字符数触发精简，按真实上下文比例判断。
+      // 小于 65% 上下文时保留完整系统提示、工具目录和历史；超过才压缩。
       leanPrompt: true,
-      leanThresholdChars: 18000,
+      leanPromptRatio: 0.65,
+      // 0 = 关闭旧的固定字符阈值；仍保留字段兼容旧配置。
+      leanThresholdChars: 0,
+      // 远低于窗口时不再每轮向 llama-server 发一次 input_tokens 探测；
+      // 只有估算达到 ctx 的该比例，或小窗口/估算已失真时才精确计数。
+      tokenProbeRatio: 0.5,
       maxSystemChars: 1500,
       maxConversationChars: 3000,
+      // D4：三段独立预算。默认按“中大型上下文”给足输入空间；
+      // 小窗口模型仍由 ctx 比例和 overCtx 兜底，不会强行塞爆。
+      compactSystemChars: 16000,
+      compactHistoryChars: 32000,
+      compactToolChars: 24000,
       // 是否把模型生成的 reasoning_content 原样透传给 Harness，显示“思考”折叠块。
       showThinking: true,
       // 思考预算：给 reasoning 留多少 token；超过后强制收束，避免正文被思考吃空。
       thinkingBudget: 512,
-      // 输出上限：普通请求 32768，精简/压缩请求 4096（字段实际值如下）。
+      // 输出上限：普通请求 32768，精简/压缩请求 16384（字段实际值如下）。
       // 实际生效值以字段为准，注释只说明量级；网关还会按上下文和已用 token 再收紧。
       maxOutputTokens: 32768,
-      leanMaxOutputTokens: 4096,
+      leanMaxOutputTokens: 16384,
+      // 小模型/工具乱序时走“安全文件模式”：单步输出压到 6144 token，
+      // 防止 0.8B 一次 write 生成几万 token，10 分钟都看不到结尾。
+      safeMaxOutputTokens: 6144,
+      // fast 档（0.8B/1.7B）普通请求也收一下；大模型仍用 maxOutputTokens。
+      fastMaxOutputTokens: 8192,
       // 本地单卡串行推理；多个请求同时打进来只会互相抢 KV/显存。排队而不是并发。
       maxConcurrent: 1,
       queueTimeoutMs: 30000,
       // 小模型没有原生 tool_calls 时，允许 Harness 用文本工具桥；插件只提供
       // 紧凑目录和严格解析，工具执行仍由 Harness 完成。
       toolBridge: true,
-      toolBridgeMaxChars: 3200,
+      toolBridgeMaxChars: 8000,
+      // 指定模型强制走文本工具桥：只建议小模型/小显存用户手动开启。
+      // 默认留空，保留 Harness 的原生工具目录和完整功能。
+      forceToolBridgeModels: [],
+      // 原生工具模型只保留 top N 个最相关工具；0 = 关闭（默认，面向大众）。
+      maxNativeTools: 0,
       // 上下文超过预算时主动压缩；不是等 llama.cpp 报 CTX_OVERFLOW。
       autoCompact: true,
       compactionReserveTokens: 512,
@@ -234,11 +307,29 @@ export function loadConfig() {
   }
 }
 
+/** 原子写文本：同目录临时文件 + fsync + rename；崩溃/断电时不留下半截 JSON。 */
+export function writeFileAtomicSync(file, text, opts = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: opts.mode ?? 0o600 });
+  try {
+    const fd = fs.openSync(tmp, 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch { /* 部分 Windows 文件系统不支持 fsync */ }
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+export function writeJsonAtomicSync(file, value, opts = {}) {
+  writeFileAtomicSync(file, JSON.stringify(value, null, opts.space ?? 2), opts);
+}
+
 export function writeConfig(cfg) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = CONFIG_FILE + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf8');
-  fs.renameSync(tmp, CONFIG_FILE);
+  writeJsonAtomicSync(CONFIG_FILE, cfg);
   return cfg;
 }
 
@@ -280,7 +371,22 @@ export function patchConfig(patch) {
     if (typeof next.gateway.showThinking !== 'boolean') next.gateway.showThinking = true;
     next.gateway.thinkingBudget = clampInt(next.gateway.thinkingBudget, 128, 4096, 512);
     next.gateway.maxOutputTokens = clampInt(next.gateway.maxOutputTokens, 1024, 32768, 32768);
-    next.gateway.leanMaxOutputTokens = clampInt(next.gateway.leanMaxOutputTokens, 512, 16384, 4096);
+    next.gateway.leanMaxOutputTokens = clampInt(next.gateway.leanMaxOutputTokens, 512, 32768, 16384);
+    next.gateway.safeMaxOutputTokens = clampInt(next.gateway.safeMaxOutputTokens, 1024, 32768, 6144);
+    next.gateway.fastMaxOutputTokens = clampInt(next.gateway.fastMaxOutputTokens, 1024, 32768, 8192);
+    next.gateway.leanThresholdChars = clampInt(next.gateway.leanThresholdChars, 0, 1048576, 0);
+    const leanRatio = Number(next.gateway.leanPromptRatio);
+    next.gateway.leanPromptRatio = Number.isFinite(leanRatio) ? Math.max(0.3, Math.min(0.95, leanRatio)) : 0.65;
+    const tokenProbeRatio = Number(next.gateway.tokenProbeRatio);
+    next.gateway.tokenProbeRatio = Number.isFinite(tokenProbeRatio)
+      ? Math.max(0.2, Math.min(0.9, tokenProbeRatio)) : 0.5;
+    next.gateway.compactSystemChars = clampInt(next.gateway.compactSystemChars, 0, 1048576, 16000);
+    next.gateway.compactHistoryChars = clampInt(next.gateway.compactHistoryChars, 0, 1048576, 32000);
+    next.gateway.compactToolChars = clampInt(next.gateway.compactToolChars, 0, 1048576, 24000);
+    next.gateway.maxNativeTools = clampInt(next.gateway.maxNativeTools, 0, 64, 0);
+    next.gateway.forceToolBridgeModels = Array.isArray(next.gateway.forceToolBridgeModels)
+      ? next.gateway.forceToolBridgeModels.map((x) => String(x)).filter(Boolean).slice(0, 32)
+      : [];
     next.gateway.maxConcurrent = clampInt(next.gateway.maxConcurrent, 1, 8, 1);
     next.gateway.queueTimeoutMs = clampInt(next.gateway.queueTimeoutMs, 3000, 120000, 30000);
     if (typeof next.gateway.toolBridge !== 'boolean') next.gateway.toolBridge = true;
@@ -339,6 +445,8 @@ export function publicConfig(cfg) {
   const api = cfg.apiService || {};
   return {
     ...cfg,
+    // llama-server 的 key 不在前端使用；公开配置统一掩码，避免随快照外泄。
+    apiKey: mask(cfg.apiKey),
     apiKeyMasked: mask(cfg.apiKey),
     hfTokenMasked: mask(cfg.hfToken),
     hfToken: cfg.hfToken ? mask(cfg.hfToken) : '',
@@ -373,9 +481,6 @@ export function readCatalogCache() {
 }
 
 export function writeCatalogCache(cache) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = CATALOG_FILE + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(cache, null, 2), 'utf8');
-  fs.renameSync(tmp, CATALOG_FILE);
+  writeJsonAtomicSync(CATALOG_FILE, cache);
   return cache;
 }

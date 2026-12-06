@@ -6,7 +6,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { loadConfig, patchConfig, readCatalogCache } from './settings.mjs';
+import path from 'node:path';
+import { loadConfig, patchConfig, readCatalogCache, DATA_DIR, writeJsonAtomicSync } from './settings.mjs';
 import { allFamilies } from './catalog.mjs';
 import { scanModels } from './download.mjs';
 import { gatewayStatus } from './gateway.mjs';
@@ -18,6 +19,125 @@ let apiError = '';
 let requestCount = 0;
 let activeRequests = 0;
 let lastRequestAt = '';
+const USAGE_FILE = path.join(DATA_DIR, 'api-usage.json');
+let usageCache = null;
+
+function dayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function readUsage() {
+  if (usageCache) return usageCache;
+  try { usageCache = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8')); } catch { usageCache = {}; }
+  if (!usageCache || typeof usageCache !== 'object') usageCache = {};
+  // P2-20：只保留最近 30 天，旧日期不再无限累积。
+  const days = Object.keys(usageCache).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+  if (days.length > 30) {
+    for (const day of days.slice(0, days.length - 30)) delete usageCache[day];
+    try { writeJsonAtomicSync(USAGE_FILE, usageCache); } catch { /* ignore */ }
+  }
+  return usageCache;
+}
+
+function usageFor(key) {
+  const day = dayKey();
+  const u = readUsage();
+  if (!u[day]) u[day] = { total: 0, keys: {} };
+  const fp = crypto.createHash('sha1').update(String(key || '')).digest('hex').slice(0, 10);
+  return { day, u, fp, row: u[day] };
+}
+
+function noteUsage(key) {
+  const { u, fp, row } = usageFor(key);
+  row.total += 1;
+  row.keys[fp] = (row.keys[fp] || 0) + 1;
+  try { writeJsonAtomicSync(USAGE_FILE, u); } catch { /* ignore */ }
+}
+
+function noteRejected() {
+  const day = dayKey();
+  const u = readUsage();
+  if (!u[day]) u[day] = { total: 0, keys: {}, rejected: 0 };
+  u[day].rejected = (Number(u[day].rejected) || 0) + 1;
+  try { writeJsonAtomicSync(USAGE_FILE, u); } catch { /* ignore */ }
+}
+
+export function usageBoard() {
+  const u = readUsage();
+  const days = Object.keys(u).sort().slice(-7).map((day) => {
+    const row = u[day] || {};
+    const keys = Object.entries(row.keys || {}).map(([fp, count]) => ({ key: fp, count: Number(count) || 0 }))
+      .sort((a, b) => b.count - a.count).slice(0, 8);
+    return { day, total: Number(row.total) || 0, rejected: Number(row.rejected) || 0, keys };
+  });
+  const today = days[days.length - 1] || { day: dayKey(), total: 0, rejected: 0, keys: [] };
+  return { today, days, requestCount, activeRequests, lastRequestAt, note: '只记录请求次数与 key 哈希；不存正文、不存 IP。' };
+}
+
+function quotaView(cfg) {
+  const { day, row } = usageFor(cfg.apiService?.apiKey || apiKeyOf(cfg));
+  const limit = Math.max(0, Number(cfg.apiService?.dailyQuota) || 0);
+  return { day, used: row.total, limit, remaining: limit ? Math.max(0, limit - row.total) : null };
+}
+
+function apiKeyOf(cfg) {
+  return String(cfg.apiService?.apiKey || '');
+}
+
+function htmlPage() {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="theme-color" content="#0d1722"/>
+<link rel="manifest" href="/manifest.webmanifest"/>
+<title>本地模型 · 局域网共享</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1722;--card:#141f2c;--fg:#eaf4ff;--muted:#8fa4b8;--brand:#4d6bfe;--ok:#22a06b}
+*{box-sizing:border-box}body{margin:0;font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#1b2f4a,var(--bg));color:var(--fg);min-height:100vh}
+.header{padding:28px 20px 18px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px}
+.brand{font-size:26px;font-weight:750;letter-spacing:-0.5px}.sub{color:var(--muted);font-size:13px;margin-top:4px}
+.wrap{max-width:760px;margin:0 auto;padding:0 20px 40px}
+.card{background:var(--card);border:1px solid #233244;border-radius:14px;padding:16px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.btn{background:var(--brand);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-weight:650;cursor:pointer}
+.input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #2c3f55;background:#0f1925;color:var(--fg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);word-break:break-all}
+.pill{display:inline-block;padding:3px 9px;border-radius:999px;background:rgba(77,107,254,.14);color:#8fb6ff;font-size:12px}
+.bar{height:8px;border-radius:99px;background:#223247;overflow:hidden}.bar>i{display:block;height:100%;background:var(--brand)}
+</style></head><body>
+<div class="header"><div><div class="brand">本地模型 · 局域网共享</div><div class="sub">OpenAI / Ollama 兼容 · 这台设备的私有大模型</div></div><span class="pill" id="state">未连接</span></div>
+<div class="wrap">
+<div class="card"><div class="row"><b>API Key</div><div style="width:52%"><input class="input" id="key" type="password" placeholder="粘贴 API 服务里的 key"/></div></div>
+<div style="margin-top:10px;display:flex;gap:10px"><button class="btn" id="connect">连接</button><button class="btn" style="background:#25364a" id="install">安装到桌面</button></div><div class="mono" id="msg" style="margin-top:8px"></div></div>
+<div class="card"><div class="row"><b>今日额度</b><span class="mono" id="quota">-</span></div><div class="bar" style="margin-top:10px"><i id="qbar" style="width:0%"></i></div></div>
+<div class="card"><b>可用模型</b><div id="models" class="mono" style="margin-top:8px">连接后显示</div></div>
+<div class="card mono">OpenAI: <span id="base">-</span>/v1<br/>Ollama: <span id="ollama">-</span></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);let base=location.origin;let deferred=null;
+$('key').value=localStorage.getItem('dsl_api_key')||'';
+async function connect(){const key=$('key').value.trim();if(!key){$('msg').textContent='先填 API Key';return}
+localStorage.setItem('dsl_api_key',key);const r=await fetch('/api/discovery',{headers:{authorization:'Bearer '+key}});
+if(!r.ok){$('msg').textContent='Key 无效或服务未开启';$('state').textContent='未连接';return}
+const j=await r.json();$('state').textContent='已连接';$('msg').textContent='服务正常 · '+j.models.length+' 个模型';
+$('quota').textContent=j.quota.limit?j.quota.used+' / '+j.quota.limit:'今日已用 '+j.quota.used+' 次（不限）';
+$('qbar').style.width=(j.quota.limit?Math.min(100,j.quota.used/j.quota.limit*100):0)+'%';
+$('models').innerHTML=j.models.map(m=>'• '+m.id+' — '+m.display_name+' · '+m.details.context_length+' ctx').join('<br/>')||'无';
+$('base').textContent=base;$('ollama').textContent=base;}
+$('connect').onclick=connect;
+$('install').onclick=async()=>{if(deferred){deferred.prompt();return}alert('浏览器菜单里选“添加到主屏幕”')};
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferred=e});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+if(localStorage.getItem('dsl_api_key'))connect();
+</script></body></html>`;
+}
+
+const MANIFEST = JSON.stringify({
+  name: '本地模型 · 局域网共享', short_name: '本地模型', start_url: '/', display: 'standalone',
+  background_color: '#0d1722', theme_color: '#0d1722', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }],
+});
+const SW = `const C='dsl-api-v1';self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/manifest.webmanifest','/icon.svg']))));self.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)))});`;
+const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="36" fill="#0d1722"/><rect x="36" y="36" width="120" height="120" rx="26" fill="none" stroke="#4d6bfe" stroke-width="10"/><rect x="66" y="66" width="60" height="60" rx="14" fill="#4d6bfe" opacity=".55"/></svg>`;
 
 function modelList(cfg) {
   const families = allFamilies(cfg.customModels, readCatalogCache().families);
@@ -337,7 +457,34 @@ async function handle(req, res) {
     res.writeHead(204, corsHeaders(cfg));
     return res.end();
   }
-  if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
+  if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
+    res.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', ...corsHeaders(cfg) });
+    return res.end(MANIFEST);
+  }
+  if (req.method === 'GET' && pathname === '/sw.js') {
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', ...corsHeaders(cfg) });
+    return res.end(SW);
+  }
+  if (req.method === 'GET' && pathname === '/icon.svg') {
+    res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', ...corsHeaders(cfg) });
+    return res.end(ICON);
+  }
+  if (req.method === 'GET' && pathname === '/') {
+    const wantsJson = String(req.headers.accept || '').includes('application/json') || url.searchParams.get('format') === 'json';
+    if (!wantsJson) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', ...corsHeaders(cfg) });
+      return res.end(htmlPage());
+    }
+    return json(res, 200, {
+      status: 'ok',
+      service: 'dsh-plugin-local-llm api',
+      models: modelList(cfg).length,
+      interfaces: ['openai', 'ollama'],
+      requests: requestCount,
+      page: '/',
+    }, cfg);
+  }
+  if (req.method === 'GET' && (pathname === '/health')) {
     return json(res, 200, {
       status: 'ok',
       service: 'dsh-plugin-local-llm api',
@@ -349,13 +496,30 @@ async function handle(req, res) {
   if (!authOk(req, cfg)) {
     return json(res, 401, { error: { message: 'API Key 无效。请在插件的「API 服务」里复制 key。', type: 'invalid_api_key' } }, cfg);
   }
+  if (pathname === '/api/discovery') {
+    return json(res, 200, {
+      ok: true,
+      service: 'dsh-plugin-local-llm',
+      version: '1.0.5',
+      base: 'http://' + (req.headers.host || '127.0.0.1'),
+      models: modelList(cfg).map(({ id, display_name, object, details }) => ({ id, display_name, object, details })),
+      quota: quotaView(cfg),
+      interfaces: { openai: '/v1', ollama: '/api' },
+    }, cfg);
+  }
+  const quota = quotaView(cfg);
+  if (quota.limit && quota.used >= quota.limit) {
+    noteRejected();
+    return json(res, 429, { error: { message: '今日 API 配额已用完（' + quota.limit + ' 次）', type: 'quota_exceeded' } }, cfg);
+  }
 
   requestCount += 1;
   activeRequests += 1;
   lastRequestAt = new Date().toISOString();
+  noteUsage(cfg.apiService?.apiKey || apiKeyOf(cfg));
   try {
     if (pathname === '/api/version') {
-      return json(res, 200, { version: '1.0.0', service: 'dsh-plugin-local-llm' }, cfg);
+      return json(res, 200, { version: '1.0.5', service: 'dsh-plugin-local-llm' }, cfg);
     }
     if (pathname === '/api/tags') {
       return json(res, 200, { models: modelList(cfg) }, cfg);
@@ -508,6 +672,9 @@ export function apiServiceStatus() {
     requests: requestCount,
     activeRequests,
     lastRequestAt,
+    quota: quotaView(cfg),
+    pageURL: actual ? `http://${publicHost}:${actual}/` : '',
+    manifestURL: actual ? `http://${publicHost}:${actual}/manifest.webmanifest` : '',
     error: apiError || cfg.apiService?.lastError || '',
   };
 }
@@ -521,3 +688,5 @@ export function newApiServiceKey() {
   patchConfig({ apiService: { apiKey: key } });
   return key;
 }
+
+

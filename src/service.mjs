@@ -11,20 +11,37 @@ import {
 } from './settings.mjs';
 import { allFamilies, evaluate, describe, findFamily } from './catalog.mjs';
 import { detect, diskFree } from './hardware.mjs';
-import { scanModels, startDownload, cancelDownload, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, SOURCES, freeGB, formatBytes } from './download.mjs';
-import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength, readModelMeta } from './runtime.mjs';
+import { scanModels, startDownload, cancelDownload, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, SOURCES, freeGB, formatBytes, pickMainGguf } from './download.mjs';
+import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength, readModelMeta, kvSlotsStatus, restoreKvSlotManual, clearKvSlots } from './runtime.mjs';
+import { detectDiskinfer, normalizeEngine, engineLabel, DISKINFER_VERSION } from './diskinfer.mjs';
+import { contextViewFromServer, formatContextLabel } from './context.mjs';
 import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs } from './gateway.mjs';
-import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey } from './api-service.mjs';
+import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey, usageBoard } from './api-service.mjs';
 import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaPaths } from './media.mjs';
-import { mediaEngineStatus, ensureMediaRuntime, ensureFfmpeg, generateMedia } from './media-engine.mjs';
+import { mediaEngineStatus, ensureMediaRuntime, ensureFfmpeg, generateMedia, mediaModelList } from './media-engine.mjs';
 import { MEDIA_FAMILIES, MEDIA_SOURCES } from './media-catalog.mjs';
 import { setHost as setHarnessHost, syncProvider, setDefaultModel, restoreDefaultModel, harnessStatus, resetDefaultIfMissing, currentDefaultModel, compactionDebug } from './harness.mjs';
 import { importPath, scanImported, removeImported } from './importer.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
 import { checkPluginUpdate, pluginUpdateStatus, applyPluginUpdate, setPluginUpdateUrl } from './self-update.mjs';
 import { profilePlan } from './supply.mjs';
+import { effectiveCapabilities } from './capabilities.mjs';
+import { tokenState } from './tokens.mjs';
+import { budgetView, formatBudgetLine } from './budget.mjs';
+import { benchHistory, costEstimate, healthReport, runBench, specBenchStatus, saveSpecBench, writeCardFile } from './bench.mjs';
+import { ragStatus, buildRagIndex, retrieve, clearRagIndex } from './rag.mjs';
+import { buildRepoMap } from './repomap.mjs';
+import { audioStatus, transcribe, tts, shiftSrt } from './audio.mjs';
+import { quantizeStatus, startQuantize, cancelQuantize } from './quantize.mjs';
+import { listReplay, getReplay, replay as replayRequest, compareReplay } from './replay.mjs';
+import { enqueueMedia, mediaQueueStatus, clearMediaQueue, cancelMedia, resumeMediaQueue } from './media-queue.mjs';
+import { ggufStatus, splitGguf, mergeGguf, cancelGguf } from './gguf-tools.mjs';
+import { runToolDrill } from './drill.mjs';
+import { mediaGallery, setMediaFavorite, deleteMediaOutput, cancelMediaGeneration } from './media-engine.mjs';
+import { buildDiagnostics } from './diagnostics.mjs';
+import { scanExternal, importExternal } from './external-import.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.5';
 let rootCtx = null;
 let booted = false;
 let bootError = null;
@@ -91,6 +108,8 @@ function findRecord(cfg, body = {}) {
           modelId: ('local-' + f.id + '-' + q.id).replace(/[^\w.\-]+/g, '-').toLowerCase(),
           firstGguf: path.join(cfg.modelsDir, f.id, q.id),
           path: path.join(cfg.modelsDir, f.id, q.id),
+          diskStream: Boolean(f.diskStream),
+          engineHint: String(f.engineHint || ''),
         };
       }
     }
@@ -249,6 +268,8 @@ export function startModelWatcher() {
         modelId: rec.modelId,
         familyId: rec.familyId,
         quantId: rec.quantId,
+        diskStream: Boolean(rec.diskStream),
+        engineHint: String(rec.engineHint || ''),
       }, { alias: rec.modelId, timeoutSec: Number(cfg.runtime.timeoutSec) || 600 });
       await resetHarnessForModel(rec.modelId);
       lastDefaultModel = id;
@@ -318,6 +339,8 @@ export function startServerWatchdog() {
         modelId: rec.modelId,
         familyId: rec.familyId,
         quantId: rec.quantId,
+        diskStream: Boolean(rec.diskStream),
+        engineHint: String(rec.engineHint || ''),
       }, { alias: rec.modelId, timeoutSec: Number(cfg.runtime.timeoutSec) || 600 });
       await resetHarnessForModel(rec.modelId);
       patchConfig({ harness: { lastError: '' } });
@@ -367,6 +390,10 @@ async function switchDefaultModel(cfg, rec, effort) {
     path: rec.firstGguf || rec.path,
     name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(),
     modelId: rec.modelId,
+    familyId: rec.familyId,
+    quantId: rec.quantId,
+    diskStream: Boolean(rec.diskStream),
+    engineHint: String(rec.engineHint || ''),
   };
   beginGatewayMaintenance();
   try {
@@ -408,6 +435,8 @@ export async function boot() {
     let startPath = cfg.runtime.lastModelPath;
     let startName = startPath ? path.basename(startPath) : '';
     let startModelId = 'local-last';
+    let startDiskStream = false;
+    let startEngineHint = '';
     try {
       const def = currentDefaultModel();
       if (def && def.provider === 'local-llm') {
@@ -416,6 +445,8 @@ export async function boot() {
           startPath = rec.firstGguf;
           startName = `${rec.familyName || '本地'} ${rec.label || ''}`.trim();
           startModelId = rec.modelId;
+          startDiskStream = Boolean(rec.diskStream);
+          startEngineHint = String(rec.engineHint || '');
         }
       }
     } catch { /* 首次启动 host 还没注入时保持 lastModelPath */ }
@@ -426,7 +457,10 @@ export async function boot() {
         const nowCfg = loadConfig();
         if (userPaused || nowCfg.runtime.pausedByUser) return;
         if (serverStatus().status === 'running') return;
-        startServer(nowCfg, { path: startPath, name: startName, modelId: startModelId })
+        startServer(nowCfg, {
+          path: startPath, name: startName, modelId: startModelId,
+          diskStream: startDiskStream, engineHint: startEngineHint,
+        })
           .then(() => bgSync())
           .catch(() => {});
       }, 1500);
@@ -452,13 +486,115 @@ export function mediaSnapshot() {
 
 export async function snapshot(opts = {}) {
   const cfg = loadConfig();
+  // P2：设置页高频轮询只取运行态字段，不重扫模型目录、硬件、画廊和基准历史。
+  if (String(opts.scope || '').toLowerCase() === 'light') {
+    const server = serverStatus();
+    const gateway = gatewayStatus();
+    const lastReq = gateway.lastRequest || null;
+    const budgetCtx = Number(server.status === 'running' ? server.ctx : 0) || Number(lastReq?.ctx) || 0;
+    const budget = budgetView({
+      usedTokens: lastReq ? lastReq.estimatedTokens : 0,
+      outputTokens: lastReq ? lastReq.maxTokens : 0,
+      contextLimit: budgetCtx,
+      tokenSource: lastReq?.tokenSource || tokenState().mode,
+      modelName: (server.status === 'running' ? server.modelName : '') || lastReq?.modelName || '',
+      at: lastReq?.at || '',
+      requested: Boolean(lastReq),
+    });
+    budget.modelId = lastReq?.modelId || '';
+    budget.label = formatBudgetLine(budget);
+    budget.bridge = lastReq ? {
+      tools: Number(lastReq.toolBridgeTools) || 0,
+      total: Number(lastReq.toolBridgeTotal) || 0,
+      dropped: Number(lastReq.toolBridgeDropped) || 0,
+    } : null;
+    return {
+      ok: true,
+      light: true,
+      version: VERSION,
+      app: 'dsh-plugin-local-llm',
+      at: new Date().toISOString(),
+      config: publicConfig(cfg),
+      platform: `${process.platform} ${os.release()}`,
+      server,
+      runtime: { server },
+      gateway,
+      budget,
+      tokens: tokenState(),
+      apiService: apiServiceStatus(),
+      harness: harnessStatus(),
+      lab: { mediaQueue: mediaQueueStatus(), rag: ragStatus(), quantize: quantizeStatus(), replay: listReplay(4) },
+      service: {
+        booted,
+        bootError,
+        syncing,
+        uptime: process.uptime(),
+        watcher: {
+          busy: watchBusy,
+          busyMs: watchStartedAt ? Date.now() - watchStartedAt : 0,
+          retryInMs: Math.max(0, watchRetryAt - Date.now()),
+          lastDefaultModel,
+          activeRequests: gatewayActiveRequests(),
+          oldestRequestMs: gatewayOldestRequestMs(),
+          watchdogBusy,
+          watchdogFailStreak,
+        },
+      },
+    };
+  }
   const hw = await detect({ force: Boolean(opts.forceHardware), modelsDir: cfg.modelsDir });
   const cache = readCatalogCache();
   const evalResult = evaluate(hw, hw?.disk?.freeGB ?? freeGB(cfg.modelsDir) ?? 0, cfg.customModels, cache.families);
   const models = scanModels(cfg, allFamilies(cfg.customModels, cache.families));
   const runtime = detectRuntime(cfg, Boolean(opts.forceRuntime));
   const server = serverStatus();
+  const liveModel = server.status === 'running'
+    ? models.find((m) => (server.modelId && m.modelId === server.modelId)
+      || (server.modelPath && m.firstGguf && String(server.modelPath).toLowerCase() === String(m.firstGguf).toLowerCase()))
+    : null;
+  const modelsOut = models.map((m) => {
+    const nativeContextLength = Number(m.contextLength) || 0;
+    if (!liveModel || liveModel !== m) return { ...m, nativeContextLength, effectiveContextLength: null, context: null };
+    const caps = effectiveCapabilities(m.capabilities, server);
+    // D3：运行中的模型分开说「实际」和「GGUF 声明」，面板不再把声明上限当可用窗口。
+    const view = contextViewFromServer(server, nativeContextLength);
+    return {
+      ...m,
+      nativeContextLength,
+      effectiveContextLength: view.effective || nativeContextLength,
+      context: {
+        effective: view.effective,
+        declared: view.declared,
+        source: view.source,
+        adjusted: view.adjusted,
+        reason: view.reason,
+        label: formatContextLabel(view),
+      },
+      capabilities: caps,
+    };
+  });
   const gateway = gatewayStatus();
+  // D5：上下文预算。上限只认运行时真实 n_ctx（运行中）或最近一次请求记录的 ctx；
+  // 未运行时不再拿 GGUF 声明值冒充可用窗口。已用直接抄 stats.estimatedTokens。
+  const lastReq = gateway.lastRequest || null;
+  const budgetCtx = Number(server.status === 'running' ? server.ctx : 0) || Number(lastReq?.ctx) || 0;
+  const budgetModel = (server.status === 'running' ? server.modelName : '') || lastReq?.modelName || '';
+  const budget = budgetView({
+    usedTokens: lastReq ? lastReq.estimatedTokens : 0,
+    outputTokens: lastReq ? lastReq.maxTokens : 0,
+    contextLimit: budgetCtx,
+    tokenSource: lastReq?.tokenSource || tokenState().mode,
+    modelName: budgetModel,
+    at: lastReq?.at || '',
+    requested: Boolean(lastReq),
+  });
+  budget.modelId = lastReq?.modelId || '';
+  budget.label = formatBudgetLine(budget);
+  budget.bridge = lastReq ? {
+    tools: Number(lastReq.toolBridgeTools) || 0,
+    total: Number(lastReq.toolBridgeTotal) || 0,
+    dropped: Number(lastReq.toolBridgeDropped) || 0,
+  } : null;
   const apiService = apiServiceStatus();
   const harness = harnessStatus();
   const jobs = listJobs();
@@ -476,7 +612,7 @@ export async function snapshot(opts = {}) {
   // 供给层视图：当前模型的三档显存/上下文方案，供设置页和排障使用。
   let activeModelId = '';
   try { activeModelId = String(currentDefaultModel()?.model || ''); } catch { /* host 未注入 */ }
-  const supplyModel = models.find((m) => m.modelId === activeModelId || m.quantId === activeModelId) || models[0] || null;
+  const supplyModel = modelsOut.find((m) => m.modelId === activeModelId || m.quantId === activeModelId) || modelsOut[0] || null;
   const caps = supplyModel?.capabilities || {};
   let supplyMeta = null;
   try {
@@ -504,11 +640,11 @@ export async function snapshot(opts = {}) {
     disk,
     families: evalResult.families,
     recommended: evalResult.recommended,
-    models,
-    modelCount: models.length,
-    downloaded: models,
-    importedCount: models.filter((m) => m.imported).length,
-    downloadedCount: models.filter((m) => !m.imported).length,
+    models: modelsOut,
+    modelCount: modelsOut.length,
+    downloaded: modelsOut,
+    importedCount: modelsOut.filter((m) => m.imported).length,
+    downloadedCount: modelsOut.filter((m) => !m.imported).length,
     jobs,
     server,
     sources: SOURCES,
@@ -526,11 +662,21 @@ export async function snapshot(opts = {}) {
     },
     runtime: {
       ...runtime,
+      engine: normalizeEngine(cfg.runtime?.engine),
+      engineLabel: engineLabel(cfg.runtime?.engine),
+      // 两个引擎都探测：面板同时显示 llama.cpp 与 diskinfer 的可用性，
+      // 切换引擎后不必等重新检测。
+      disk: detectDiskinfer(cfg),
+      diskVersion: DISKINFER_VERSION,
       job: runtimeJobInfo(),
       server,
       versionLabel: runtime.version || runtime.build || '',
     },
     gateway,
+    // D2：token 计数来源（估算 / 运行时精确），面板「上下文」卡据此显示切换状态。
+    tokens: tokenState(),
+    // D5：上下文预算（已用 / 剩余 / 预测输出），面板「预算」区直接渲染。
+    budget,
     supply: {
       ...cfg.supply,
       activeModel: supplyModel ? {
@@ -546,6 +692,21 @@ export async function snapshot(opts = {}) {
       updatedAt: cache.updatedAt,
       discoveredCount: cache.families.length,
       families: cache.families.length,
+    },
+    lab: {
+      settings: cfg.lab || {},
+      rag: { ...(cfg.rag || {}), ...ragStatus() },
+      repomap: { ...(cfg.repomap || {}), enabledFiles: 0 },
+      audio: audioStatus(cfg),
+      quantize: quantizeStatus(),
+      gguf: ggufStatus(),
+      kvSlots: kvSlotsStatus(),
+      benchHistory: benchHistory(6),
+      specBench: specBenchStatus(),
+      replay: listReplay(8),
+      mediaQueue: mediaQueueStatus(),
+      gallery: mediaGallery({}).slice(0, 12),
+      cost: costEstimate({ hours: 0, hardware: hw }),
     },
     service: {
       booted,
@@ -572,9 +733,10 @@ async function resolveStart(cfg, body) {
     const rec = findRecord(cfg, body);
     if (!rec) throw new Error('找不到要启动的模型');
     if (rec.path && fs.existsSync(rec.path) && fs.statSync(rec.path).isDirectory()) {
-      const ggufs = fs.readdirSync(rec.path).filter((x) => /\.gguf$/i.test(x) && !/mmproj|imatrix|mtp|dspark/i.test(x));
+      const ggufs = fs.readdirSync(rec.path).filter((x) => /\.gguf$/i.test(x) && !/mmproj|imatrix|mtp|dspark|projector/i.test(x));
       if (!ggufs.length) throw new Error('模型目录里没有 .gguf');
-      rec.firstGguf = path.join(rec.path, ggufs.sort((a, b) => a.localeCompare(b))[0]);
+      // 不能按文件名排序：Qwen4 的 `...-engram.gguf` 可能排在主模型前面。
+      rec.firstGguf = pickMainGguf(ggufs.map((x) => path.join(rec.path, x)));
     }
     return rec;
   }
@@ -650,6 +812,7 @@ async function pickDirectory() {
 const SAFE_PATCH_KEYS = new Set([
   'modelsDir', 'extraModelDirs', 'source', 'hfToken', 'download', 'runtime', 'gateway', 'harness',
   'apiKey', 'apiService', 'media', 'customModels', 'importedModels', 'placements', 'enabled', 'supply',
+  'lab', 'rag', 'repomap', 'audio', 'selfUpdate',
 ]);
 
 function sanitizePatch(body) {
@@ -848,7 +1011,7 @@ export async function action(body = {}) {
         const hit = currentModels(cfg).find((m) => m.familyId === rec.familyId && m.quantId === rec.quantId);
         if (hit) rec.firstGguf = hit.firstGguf;
       }
-      const model = { path: rec.firstGguf || rec.path, name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(), modelId: rec.modelId, familyId: rec.familyId, quantId: rec.quantId };
+      const model = { path: rec.firstGguf || rec.path, name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(), modelId: rec.modelId, familyId: rec.familyId, quantId: rec.quantId, diskStream: Boolean(rec.diskStream), engineHint: String(rec.engineHint || '') };
       patchConfig({ runtime: { lastModelPath: model.path } });
       switchBusy = true;
       watchGeneration += 1;
@@ -880,7 +1043,13 @@ export async function action(body = {}) {
 
     case 'setContext': {
       const rec = findRecord(cfg, body);
-      if (!rec) throw new Error('找不到要设置上下文的模型');
+      if (!rec) {
+        // 媒体模型也挂在 local-llm provider 下，但上下文窗口对它们没有意义。
+        // 面板已隐藏滑块，这里再兜底，避免旧页面或外部调用把 SD-Turbo 当成文本模型。
+        const media = mediaModelList(cfg).find((m) => [m.id, m.name, m.familyId].includes(String(body.modelId || '')));
+        if (media) throw new Error('媒体模型没有文本上下文可设置，请切换到本地文本模型');
+        throw new Error('找不到要设置上下文的模型');
+      }
       let ctx = Math.floor(Number(body.ctx) || 0);
       if (!(ctx > 0)) throw new Error('上下文长度无效');
       const native = Number(rec.contextLength) || modelContextLength(rec.firstGguf || rec.path || '') || 0;
@@ -904,6 +1073,8 @@ export async function action(body = {}) {
             modelId: rec.modelId,
             familyId: rec.familyId,
             quantId: rec.quantId,
+            diskStream: Boolean(rec.diskStream),
+            engineHint: String(rec.engineHint || ''),
           }, { ctx, alias: rec.modelId });
         } finally {
           switchBusy = false;
@@ -927,7 +1098,7 @@ export async function action(body = {}) {
       userPaused = false;
       patchConfig({ runtime: { pausedByUser: false } });
       const rec = await resolveStart(cfg, body);
-      const model = { path: rec.firstGguf || rec.path, name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(), modelId: rec.modelId };
+      const model = { path: rec.firstGguf || rec.path, name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(), modelId: rec.modelId, familyId: rec.familyId, quantId: rec.quantId, diskStream: Boolean(rec.diskStream), engineHint: String(rec.engineHint || '') };
       beginGatewayMaintenance();
       switchBusy = true;
       watchGeneration += 1;
@@ -980,6 +1151,26 @@ export async function action(body = {}) {
         return { ok: true, config: publicConfig(next), runtime: detectRuntime(next, true) };
       }
       throw new Error('缺少 path');
+
+    case 'diskPath': {
+      const next = patchConfig({ runtime: { diskinferPath: String(body.path || '') } });
+      return { ok: true, config: publicConfig(next), disk: detectDiskinfer(next, true) };
+    }
+
+    case 'setEngine': {
+      const engine = normalizeEngine(body.engine);
+      const next = patchConfig({ runtime: { engine } });
+      const server = serverStatus();
+      return {
+        ok: true,
+        engine,
+        engineLabel: engineLabel(engine),
+        config: publicConfig(next),
+        disk: detectDiskinfer(next, true),
+        server,
+        restartRequired: server.status === 'running',
+      };
+    }
 
     case 'openFolder':
       return openFolder(body.path || cfg.modelsDir);
@@ -1084,6 +1275,241 @@ export async function action(body = {}) {
       return { ok: true, key, apiService: apiServiceStatus() };
     }
 
+    case 'modelHealth': {
+      const rec = findRecord(loadConfig(), body);
+      if (!rec) throw new Error('找不到模型');
+      const file = rec.firstGguf || rec.path;
+      let exists = false;
+      let magic = '';
+      let bytes = 0;
+      try {
+        const st = fs.statSync(file);
+        exists = st.isFile();
+        bytes = st.size;
+        const fd = fs.openSync(file, 'r');
+        const b = Buffer.alloc(4);
+        fs.readSync(fd, b, 0, 4, 0);
+        fs.closeSync(fd);
+        magic = b.toString('ascii');
+      } catch { /* ignore */ }
+      let meta = null;
+      try { meta = readModelMeta(file); } catch { /* ignore */ }
+      return {
+        ok: true,
+        health: {
+          modelId: rec.modelId,
+          name: `${rec.familyName || ''} ${rec.label || ''}`.trim(),
+          file, exists, magic, bytes, gguf: magic === 'GGUF',
+          contextLength: Number(meta?.contextLength) || Number(rec.contextLength) || 0,
+          architecture: meta?.architecture || '',
+          shards: Array.isArray(rec.files) ? rec.files.length : 1,
+          warnings: [
+            !exists ? '文件不存在' : '',
+            exists && magic !== 'GGUF' ? '文件头不是 GGUF' : '',
+            !meta?.contextLength ? '读不到 context_length' : '',
+          ].filter(Boolean),
+        },
+      };
+    }
+
+    case 'labPatch': {
+      const patch = body.patch && typeof body.patch === 'object' ? body.patch : {};
+      patchConfig(patch);
+      return { ok: true, config: publicConfig(loadConfig()) };
+    }
+
+    case 'labStatus': {
+      const s = await snapshot();
+      return { ok: true, lab: s.lab, apiService: s.apiService, gateway: s.gateway, server: s.server };
+    }
+
+    case 'benchRun': {
+      const result = await runBench(loadConfig(), body);
+      return { ok: true, bench: result };
+    }
+
+    case 'benchCompare': {
+      const ids = (Array.isArray(body.modelIds) ? body.modelIds : []).map(String).filter(Boolean).slice(0, 5);
+      if (ids.length < 2) throw new Error('对比跑分至少需要 2 个模型');
+      const original = serverStatus().modelId || '';
+      const rows = [];
+      for (const modelId of ids) {
+        try {
+          await action({ action: 'start', modelId, timeoutSec: body.timeoutSec || 180 });
+          const bench = await runBench(loadConfig(), { prompts: body.prompts, maxTokens: body.maxTokens || 128 });
+          rows.push({ modelId, ok: true, avgTokensPerSec: bench.avgTokensPerSec, avgLatencyMs: bench.avgLatencyMs, totalMs: bench.totalMs, okCount: bench.ok, prompts: bench.prompts });
+        } catch (e) {
+          rows.push({ modelId, ok: false, error: String(e?.message || e) });
+        }
+      }
+      if (original) {
+        try { await action({ action: 'start', modelId: original }); } catch { /* 恢复失败不覆盖结果 */ }
+      }
+      const best = rows.filter((r) => r.ok).sort((a, b) => b.avgTokensPerSec - a.avgTokensPerSec)[0] || null;
+      return { ok: true, compare: { at: new Date().toISOString(), rows, best: best?.modelId || '' } };
+    }
+
+    case 'benchList':
+      return { ok: true, history: benchHistory(20) };
+
+    case 'specSave': {
+      const row = body.row && typeof body.row === 'object' ? body.row : {};
+      if (!row.key) throw new Error('实测结论需要 key');
+      return { ok: true, specBench: saveSpecBench(row) };
+    }
+
+    case 'healthReport': {
+      const report = await healthReport(loadConfig(), { skipBench: Boolean(body.skipBench), force: Boolean(body.force) });
+      return { ok: true, report };
+    }
+
+    case 'cardCreate': {
+      const bench = body.bench || (await runBench(loadConfig(), body));
+      const hw = body.hardware || (await detect({ force: false, modelsDir: loadConfig().modelsDir }));
+      const card = writeCardFile(bench, hw, VERSION);
+      return { ok: true, card: { file: card.file, name: card.name, svg: card.svg }, bench };
+    }
+
+    case 'costEstimate':
+      return { ok: true, cost: costEstimate({ hours: body.hours, hardware: await detect({ force: false, modelsDir: loadConfig().modelsDir }) }) };
+
+    case 'ragBuild':
+      return { ok: true, rag: buildRagIndex({ dir: body.dir, maxFiles: body.maxFiles }) };
+
+    case 'ragQuery':
+      return { ok: true, query: String(body.query || ''), hits: retrieve(String(body.query || ''), body.k || 4), status: ragStatus() };
+
+    case 'ragClear':
+      return { ok: true, rag: clearRagIndex() };
+
+    case 'repoMap': {
+      const root = String(body.dir || loadConfig().repomap?.dir || '').trim();
+      if (!root) throw new Error('Repo Map 需要目录');
+      return { ok: true, map: buildRepoMap(root, { maxFiles: body.maxFiles }) };
+    }
+
+    case 'quantizeStart':
+      return { ok: true, quantize: startQuantize(body) };
+
+    case 'quantizeCancel':
+      return { ok: true, quantize: cancelQuantize() };
+
+    case 'quantizeStatus':
+      return { ok: true, quantize: quantizeStatus() };
+
+    case 'kvStatus':
+      return { ok: true, kv: kvSlotsStatus() };
+
+    case 'apiUsage':
+      return { ok: true, usage: usageBoard() };
+
+    case 'kvRestore':
+      return { ok: true, kv: await restoreKvSlotManual(body.name, body.modelId) };
+
+    case 'kvClear':
+      return { ok: true, kv: clearKvSlots() };
+
+    case 'ggufStatus':
+      return { ok: true, gguf: ggufStatus() };
+
+    case 'ggufSplit':
+      return { ok: true, gguf: splitGguf(body) };
+
+    case 'ggufMerge':
+      return { ok: true, gguf: mergeGguf(body) };
+
+    case 'ggufCancel':
+      return { ok: true, gguf: cancelGguf() };
+
+    case 'replayList':
+      return { ok: true, replay: listReplay(30) };
+
+    case 'replayGet':
+      return { ok: true, replay: getReplay(body.id) };
+
+    case 'replayRun':
+      return { ok: true, replay: await replayRequest(body.id, gatewayBaseURL()) };
+
+    case 'replayCompare':
+      return { ok: true, compare: await compareReplay(body.a, body.b, gatewayBaseURL()) };
+
+    case 'mediaQueueAdd':
+      return { ok: true, queue: enqueueMedia(loadConfig(), body.body || body) };
+
+    case 'mediaQueueClear':
+      return { ok: true, queue: clearMediaQueue() };
+
+    case 'mediaQueueCancel': {
+      const q = cancelMedia(body.id);
+      if (q.cancelling) cancelMediaGeneration();
+      return { ok: true, queue: q };
+    }
+
+    case 'mediaQueueStatus':
+      return { ok: true, queue: mediaQueueStatus() };
+
+    case 'mediaQueueResume':
+      return { ok: true, queue: resumeMediaQueue() };
+
+    case 'mediaGallery':
+      return { ok: true, gallery: mediaGallery({ kind: body.kind, query: body.query, favorite: body.favorite }) };
+
+    case 'mediaFavorite':
+      return { ok: true, favorite: setMediaFavorite(body.name, Boolean(body.favorite)) };
+
+    case 'mediaDelete':
+      return { ok: true, deleted: deleteMediaOutput(body.name) };
+
+    case 'drillRun':
+      return { ok: true, drill: await runToolDrill(loadConfig(), body) };
+
+    case 'audioStatus':
+      return { ok: true, audio: audioStatus(loadConfig()) };
+
+    case 'audioTranscribe':
+      return { ok: true, transcript: await transcribe(body.file, body) };
+
+    case 'audioTts':
+      return { ok: true, tts: await tts(body.text, body) };
+
+    case 'audioShift':
+      return { ok: true, srt: shiftSrt(body.file, Number(body.offsetMs) || 0, Number(body.ratio) || 1) };
+
+    case 'externalScan':
+      return { ok: true, external: scanExternal() };
+
+    case 'externalImport':
+      return { ok: true, imported: importExternal(body.entries || []) };
+
+    case 'modelSettingsSet': {
+      const id = String(body.modelId || '').trim();
+      if (!id) throw new Error('modelSettingsSet 需要 modelId');
+      const patch = {};
+      for (const k of ['ctx', 'threads', 'ngl', 'kvCache', 'maxOutput', 'leanMaxOutput']) {
+        if (body[k] !== undefined && body[k] !== '') patch[k] = Number(body[k]);
+      }
+      const all = { ...(loadConfig().runtime?.modelSettings || {}), [id]: patch };
+      patchConfig({ runtime: { modelSettings: all } });
+      return { ok: true, modelId: id, settings: all[id] };
+    }
+
+    case 'modelSettingsClear': {
+      const all = { ...(loadConfig().runtime?.modelSettings || {}) };
+      delete all[String(body.modelId || '')];
+      patchConfig({ runtime: { modelSettings: all } });
+      return { ok: true, modelSettings: all };
+    }
+
+    case 'diagnostics': {
+      const s = await snapshot();
+      return buildDiagnostics(s);
+    }
+
+    case 'apiQuota': {
+      patchConfig({ apiService: { dailyQuota: Math.max(0, Math.floor(Number(body.dailyQuota) || 0)) } });
+      return { ok: true, apiService: apiServiceStatus() };
+    }
+
     case 'serverLogs':
       return { ok: true, logs: serverStatus().logTail || [], logFile: serverStatus().logFile || '' };
 
@@ -1099,6 +1525,7 @@ export { VERSION };
 
 // 模块加载即开始监听；boot() 可能因为已有实例/HMR 不再执行，不能只依赖 boot。
 startModelWatcher();
+
 
 
 

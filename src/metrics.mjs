@@ -114,6 +114,8 @@ export function metricsSnapshot() {
     avgTokensPerSec,
     promptTokens: totalPromptTokens,
     completionTokens: totalCompletionTokens,
+    totalGenerationMs,
+    totalProcessingMs: Math.round(totalGenerationMs),
     cacheRatePct: cacheRate,
     failureRatePct: failureRate,
     routes: { ...routes },

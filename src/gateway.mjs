@@ -13,11 +13,17 @@ import { allFamilies } from './catalog.mjs';
 import { scanModels } from './download.mjs';
 import { startServer, stopServer, serverStatus, adoptServer, apiBase, baseUrl, healthCheck } from './runtime.mjs';
 import { generateMedia, mediaEngineStatus, mediaOutputPath, mediaOutputMime, mediaModelList } from './media-engine.mjs';
-import { capabilitiesFor, routeDecision } from './capabilities.mjs';
-import { toolBridgePrompt, parseToolCalls, validateJsonSchema, compactMessages } from './supply.mjs';
+import { capabilitiesFor, routeDecision, effectiveCapabilities, estimateTokens, outputCeilingFor } from './capabilities.mjs';
+import { resolveTokenCount, applyPreciseTokens, shouldProbeForContext } from './tokens.mjs';
+import { sectionBudgets, compactMessageSections, buildCompactionReport, hardClampMessages } from './compact.mjs';
+import { toolBridgePrompt, parseToolCalls, validateJsonSchema, compactMessages, newToolCallId } from './supply.mjs';
 import { isCodeRequest, codePromptFromMessages, detectLanguage, extractCode, codeFileName, codePreview, CODE_SYSTEM } from './codegen.mjs';
 import { localError, classifyUpstream } from './errors.mjs';
+import { saveReplay } from './replay.mjs';
+import { ragPrompt } from './rag.mjs';
+import { repoMapPrompt } from './repomap.mjs';
 import * as metrics from './metrics.mjs';
+import { resetWriteStatus, feedWriteToolCall, finishWriteStatus, failWriteStatus, writeStatusSnapshot } from './write-monitor.mjs';
 
 let gateway = null;
 let gatewayError = null;
@@ -28,28 +34,41 @@ let activeSeq = 0;
 const activeSince = new Map();
 let maintenance = null;
 let releaseMaintenance = null;
+
 // 连续对话时不要每个请求都重跑 adoptServer + /health：命中近期健康缓存直接转发，
 // 这是首 token 之外最容易造成“每轮都慢半拍”的地方。
-let lastHealth = { port: 0, at: 0, ok: false };
+let lastHealth = { port: 0, modelPath: '', pid: 0, modelId: '', at: 0, ok: false };
 // 同一台机器只有一个 llama-server 串行槽；并发请求先排队，避免把 2GB 显存打爆。
 let queueWaiting = 0;
 let queueRunning = 0;
 const queueWaiters = [];
 let queueTimedOut = 0;
+let lastServedLabel = '';
+const fairServed = new Map();
+// D4：面板「三段占用条」只需要最近一次请求的压缩结果，保留在进程内即可。
+let lastCompaction = null;
+// D5：「上下文预算」需要最近一次请求的输入 token 与输出预算，且必须与
+// stats.estimatedTokens 同源——这里只存快照，不再二次估算。
+let lastRequest = null;
 
 function maxConcurrent(cfg) {
   return Math.max(1, Math.min(8, Number(cfg.gateway?.maxConcurrent) || 1));
 }
 
-function acquireQueueSlot(cfg) {
+function cfgFair() {
+  try { return loadConfig().lab?.fairness !== false; } catch { return true; }
+}
+
+function acquireQueueSlot(cfg, label = '') {
   const limit = maxConcurrent(cfg);
   if (queueRunning < limit) {
     queueRunning += 1;
+    if (label) fairServed.set(label, (fairServed.get(label) || 0) + 1);
     return Promise.resolve(true);
   }
   const waitMs = Math.max(3000, Number(cfg.gateway?.queueTimeoutMs) || 30000);
   return new Promise((resolve) => {
-    const entry = { resolve, timer: null, done: false };
+    const entry = { resolve, timer: null, done: false, label: String(label || '') };
     entry.timer = setTimeout(() => {
       if (entry.done) return;
       entry.done = true;
@@ -66,12 +85,23 @@ function acquireQueueSlot(cfg) {
 }
 
 function releaseQueueSlot() {
-  const next = queueWaiters.shift();
+  let next = null;
+  if (cfgFair()) {
+    // 会话亲和公平：优先挑和上一次不同 label 的队首，避免一个长会话占满队列。
+    const idx = queueWaiters.findIndex((x) => x.label && x.label !== lastServedLabel);
+    next = idx >= 0 ? queueWaiters.splice(idx, 1)[0] : queueWaiters.shift();
+  } else {
+    next = queueWaiters.shift();
+  }
   queueWaiting = queueWaiters.length;
   if (next) {
     if (next.done) return releaseQueueSlot();
     next.done = true;
     clearTimeout(next.timer);
+    if (next.label) {
+      lastServedLabel = next.label;
+      fairServed.set(next.label, (fairServed.get(next.label) || 0) + 1);
+    }
     next.resolve(true);
   } else {
     queueRunning = Math.max(0, queueRunning - 1);
@@ -79,7 +109,7 @@ function releaseQueueSlot() {
 }
 
 export function gatewayQueueInfo() {
-  return { running: queueRunning, waiting: queueWaiting, timedOut: queueTimedOut };
+  return { running: queueRunning, waiting: queueWaiting, timedOut: queueTimedOut, fairness: cfgFair(), byLabel: Object.fromEntries(fairServed) };
 }
 
 /** 模型切换期间先关门：新请求排到 barrier 后面，避免请求刚拿到旧 server 就被换模型打断。 */
@@ -192,6 +222,117 @@ function cleanMessage(msg) {
   const text = contentText(copy.content);
   copy.content = text;
   return copy;
+}
+
+/**
+ * 文本桥模式下把原生工具回合转成普通文本。
+ * 非精简路径不做消息重排，必须在这里单独转换，否则工具结果会被原样发给
+ * 不支持 tool 角色的模板（或直接丢失）。
+ */
+function bridgeToolHistory(messages) {
+  const out = [];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    if (!msg) continue;
+    if (msg.role === 'tool') {
+      out.push({ role: 'user', content: '[工具结果' + (msg.name ? ' ' + msg.name : '') + ']\n' + contentText(msg.content) });
+      continue;
+    }
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      const bodyText = contentText(msg.content);
+      out.push({
+        role: 'assistant',
+        content: (bodyText ? bodyText + '\n' : '') + '[工具调用] ' + JSON.stringify({ tool_calls: msg.tool_calls }),
+      });
+      continue;
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
+/**
+ * 把 messages 中所有 system/developer 消息提升并合并到 index 0。
+ * Qwen 的 Jinja 模板只允许开头一条 system；压缩或工具回合重排后也必须满足。
+ */
+function normalizeSystemOrder(messages) {
+  const systems = [];
+  const rest = [];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    if (!msg) continue;
+    if (msg.role === 'system' || msg.role === 'developer') {
+      const text = contentText(msg.content);
+      if (text) systems.push(text);
+      continue;
+    }
+    rest.push(msg);
+  }
+  if (!systems.length) return rest;
+  return [{ role: 'system', content: systems.join('\n\n') }, ...rest];
+}
+
+/**
+ * Qwen / llama.cpp 的模板要求 tool 消息必须紧跟在带 tool_calls 的 assistant 后面，
+ * 且 tool_call_id 能对上。Harness 压缩历史或切换模型时可能留下“孤儿 tool 消息”；
+ * 原生路径直接发给 llama-server 会 500。这里把对不上的 tool 结果降级成 user 文本，
+ * 保留信息但满足模板约束。
+ */
+function normalizeToolProtocol(messages) {
+  const out = [];
+  let pending = new Set();
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    if (!msg) continue;
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      pending = new Set(msg.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean));
+      out.push(msg);
+      continue;
+    }
+    if (msg.role === 'tool') {
+      const id = String(msg.tool_call_id || (pending.size === 1 ? [...pending][0] : ''));
+      if (id && pending.has(id)) {
+        pending.delete(id);
+        out.push(msg);
+      } else {
+        out.push({
+          role: 'user',
+          content: '[工具结果' + (msg.name ? ' ' + msg.name : '') + ']\n' + contentText(msg.content),
+        });
+      }
+      continue;
+    }
+    if (msg.role !== 'system' && msg.role !== 'developer') pending.clear();
+    out.push(msg);
+  }
+  return out;
+}
+
+/** 工具被裁剪后，Harness 可能仍指定一个已不存在的 tool_choice；删掉避免上游 400。 */
+function sanitizeToolChoice(payload, tools) {
+  const choice = payload.tool_choice;
+  if (!choice || typeof choice !== 'object') return;
+  const name = String(choice.function?.name || choice.name || '');
+  if (!name) return;
+  const available = (Array.isArray(tools) ? tools : []).some((t) => String(t?.function?.name || '') === name);
+  if (!available) delete payload.tool_choice;
+}
+
+/** 压缩后仍超窗时的最后一道保险；绝不把明知道会 CTX_OVERFLOW 的请求发出去。 */
+function clampFinalPayload(payload, ctx, stats, canTools) {
+  const c = Math.max(512, Number(ctx) || 8192);
+  const out = Math.max(64, Number(payload.max_tokens) || 0);
+  const toolTokens = estimateTokens({ messages: [], tools: canTools ? (payload.tools || []) : [] });
+  const msgTokenCap = Math.max(256, c - out - toolTokens - 64);
+  const chars = Math.max(1024, Math.floor(msgTokenCap * 1.45));
+  const before = estimateTokens({ messages: payload.messages || [], tools: canTools ? (payload.tools || []) : [] });
+  if (before <= c - 32) return false;
+  const clamped = hardClampMessages(payload.messages || [], chars);
+  const fixed = normalizeSystemOrder(canTools ? normalizeToolProtocol(clamped.messages) : clamped.messages);
+  payload.messages = fixed;
+  const after = estimateTokens({ messages: fixed, tools: canTools ? (payload.tools || []) : [] });
+  stats.hardClamped = true;
+  stats.hardClampBefore = before;
+  stats.hardClampAfter = after;
+  if (after > c - 16) stats.hardClampStillOver = true;
+  return true;
 }
 
 // 本地小模型在 lean 模式下看不到工具，却会从历史 assistant 消息里抄旧图片链接，
@@ -384,19 +525,450 @@ function injectSystemPrompt(payload, text) {  if (!text) return;
   payload.messages = messages;
 }
 
+/** 判断某个工具名是不是“向用户提问/确认”类工具。 */
+function isAskUserToolName(name) {
+  const n = String(name || '').toLowerCase();
+  return n === 'ask_user_question' || n === 'ask_question' || n === 'ask_user' || n.includes('ask_user_question');
+}
+
+function isAskUserTool(tool) {
+  return isAskUserToolName(tool?.function?.name || tool?.name);
+}
+
+function isInjectedUserText(text) {
+  const s = String(text || '').trim();
+  return !s || /^<system-reminder>/i.test(s) || /^Time sampled while preparing/i.test(s) ||
+    /repeating the exact same tool call/i.test(s) || /^Repeated tool call detected/i.test(s) ||
+    /^\[工具结果/.test(s) || /^\[工具调用\]/.test(s) || /^上下文注入/.test(s);
+}
+
+function lastRealUserIndex(messages) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    if (!isInjectedUserText(contentText(m.content))) return i;
+  }
+  return -1;
+}
+
+// 本地小模型（尤其 0.8B）会把“找文件”变成自回归循环：glob、换一个通配符、
+// 再 glob，几十轮都不进入 read/write。Harness 的 repeat-tool-reminder 只能提醒，
+// 不能从模板层阻止下一次调用，所以网关按“同一轮真实用户消息后的查找次数”兜底。
+const SEARCH_TOOL_NAMES = new Set([
+  'glob', 'glob_files', 'find', 'find_files', 'search_files', 'file_search',
+  'list_files', 'list_dir', 'ls',
+]);
+
+function isSearchToolName(name) {
+  return SEARCH_TOOL_NAMES.has(String(name || '').toLowerCase());
+}
+
+function isSearchTool(tool) {
+  return isSearchToolName(tool?.function?.name || tool?.name);
+}
+
+function searchLoopState(messages, limit) {
+  const from = lastRealUserIndex(messages);
+  const cap = Math.max(2, Number(limit) || 4);
+  if (from < 0) return { active: false, count: 0, empty: 0, limit: cap, names: [] };
+  let count = 0;
+  let empty = 0;
+  const names = [];
+  const pending = new Map();
+  for (let i = from + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        const name = String(tc?.function?.name || '');
+        if (!isSearchToolName(name)) continue;
+        count += 1;
+        names.push(name);
+        if (tc?.id) pending.set(String(tc.id), name);
+      }
+    }
+    if (m.role === 'tool' && pending.has(String(m.tool_call_id || ''))) {
+      const text = contentText(m.content);
+      if (/no (files|matches|results)|未找到|没有(找到|匹配)|not found|0 (files|matches|results)/i.test(text)) empty += 1;
+      pending.delete(String(m.tool_call_id || ''));
+    }
+  }
+  return { active: count >= cap, count, empty, limit: cap, names: Array.from(new Set(names)) };
+}
+
+/**
+ * BUG-16：用户已回答过 ask_user_question，模型却继续发完全相同的确认问题。
+ * 返回最后一次真实用户提问之后、该工具是否已经有 tool 结果，以及模型在
+ * 拿到答案后有没有继续做别的动作。只有“刚拿到答案、还没做任何后续动作”
+ * 才临时移除工具；一旦模型继续工作，下一轮就重新允许它提出新的问题。
+ */
+function askUserAnswerState(messages) {
+  const from = lastRealUserIndex(messages);
+  if (from < 0) return { answered: false, answer: '', calls: 0, blocked: false, progressed: false };
+  let answered = false;
+  let answer = '';
+  let answerAt = -1;
+  let calls = 0;
+  let pendingIds = new Set();
+  for (let i = from + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      const asks = m.tool_calls.filter((tc) => isAskUserToolName(tc?.function?.name));
+      if (asks.length) {
+        calls += asks.length;
+        pendingIds = new Set(asks.map((tc) => String(tc.id || '')).filter(Boolean));
+      }
+    }
+    if (m.role === 'tool' && pendingIds.size && pendingIds.has(String(m.tool_call_id || ''))) {
+      answered = true;
+      answer = contentText(m.content).slice(0, 600);
+      answerAt = i;
+      pendingIds.delete(String(m.tool_call_id || ''));
+    }
+  }
+  let progressed = false;
+  if (answerAt >= 0) {
+    for (let i = answerAt + 1; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (!m || m.role !== 'assistant') continue;
+      const askCalls = Array.isArray(m.tool_calls)
+        ? m.tool_calls.filter((tc) => isAskUserToolName(tc?.function?.name))
+        : [];
+      const otherCalls = Array.isArray(m.tool_calls) ? m.tool_calls.length - askCalls.length : 0;
+      if (otherCalls > 0 || (askCalls.length === 0 && contentText(m.content).trim())) {
+        progressed = true;
+        break;
+      }
+    }
+  }
+  return { answered, answer, calls, blocked: answered && !progressed, progressed };
+}
+
+/** 去掉历史里完全相同的重复 ask_user_question 回合，打断模型对“重复问”的模仿。 */
+function collapseDuplicateAskRounds(messages) {
+  const out = [];
+  const seen = new Set();
+  const dropIds = new Set();
+  let collapsed = 0;
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === 'tool' && dropIds.has(String(m.tool_call_id || ''))) continue;
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length &&
+        contentText(m.content).trim() === '' && m.tool_calls.every((tc) => isAskUserToolName(tc?.function?.name))) {
+      const key = JSON.stringify(m.tool_calls.map((tc) => ({ name: tc?.function?.name, arguments: tc?.function?.arguments })));
+      if (seen.has(key)) {
+        for (const tc of m.tool_calls) if (tc?.id) dropIds.add(String(tc.id));
+        collapsed += 1;
+        continue;
+      }
+      seen.add(key);
+    }
+    out.push(m);
+  }
+  return { messages: out, collapsed };
+}
+
+/** 从 Harness 的 <available_skills> 目录提取精确技能名。 */
+function availableSkillNames(messages) {
+  const text = (Array.isArray(messages) ? messages : []).map((m) => contentText(m?.content)).join('\n');
+  const block = text.match(/<available_skills>([\s\S]*?)<\/available_skills>/i);
+  if (!block) return [];
+  const names = [];
+  for (const m of block[1].matchAll(/^[ \t]*-[ \t]*`([^`]+)`/gm)) {
+    const name = String(m[1] || '').trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names.slice(0, 24);
+}
+
+function isInvalidSkillResult(content) {
+  // 只认“技能名无效”的明确报错。不能把普通的 no longer available 当成技能名无效，
+  // 否则普通工具结果会误触发 safefile 降级，把小模型的任务能力直接砍掉。
+  return /invalid skill name|unknown skill|skill\s+["']?[^"'\n]{0,100}["']?\s+(?:is\s+)?(?:unknown|not found|not available|no longer available)|(?:技能名|skill name)[：: ]?(?:无效|不存在)/i.test(String(content || ''));
+}
+
+function isSkillToolCall(tc) {
+  return String(tc?.function?.name || '').toLowerCase() === 'skill';
+}
+
+/**
+ * BUG-17：本地模型把 skill 当成“创建技能/查文档”入口，连续用中文猜测技能名。
+ * 把“只包含 skill 调用、且结果明确是 invalid skill name”的回合整段删掉，
+ * 避免历史里的连续失败样例继续诱导模型猜下一个名字。保留正常的 skill 调用。
+ */
+function collapseInvalidSkillRounds(messages) {
+  const out = [];
+  const dropIds = new Set();
+  let collapsed = 0;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.role === 'tool' && dropIds.has(String(m.tool_call_id || ''))) continue;
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length &&
+        m.tool_calls.every(isSkillToolCall)) {
+      const ids = m.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean);
+      const toolResults = [];
+      for (let j = i + 1; j < messages.length && messages[j]?.role === 'tool'; j += 1) toolResults.push(messages[j]);
+      const matching = toolResults.filter((t) => ids.includes(String(t.tool_call_id || '')));
+      if (matching.length && matching.every((t) => isInvalidSkillResult(contentText(t.content))) &&
+          matching.length === ids.length) {
+        for (const id of ids) dropIds.add(id);
+        collapsed += 1;
+        i += toolResults.length;
+        continue;
+      }
+    }
+    out.push(m);
+  }
+  return { messages: out, collapsed };
+}
+
+/** 当前真实用户回合里是否已经出现过无效技能调用。 */
+function invalidSkillState(messages) {
+  const from = lastRealUserIndex(messages);
+  if (from < 0) return { invalid: false, count: 0 };
+  let count = 0;
+  for (let i = from + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m?.role === 'tool' && isInvalidSkillResult(contentText(m.content))) count += 1;
+  }
+  return { invalid: count > 0, count };
+}
+
+// 成功加载 dsh-doc 后，模型常把文档章节名当技能名继续调用 skill。
+// 本轮已经拿到文档内容，直接隐藏 skill，按文档写文件即可。
+function dshDocLoadedState(messages) {
+  const from = lastRealUserIndex(messages);
+  if (from < 0) return false;
+  for (let i = from + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m?.role !== 'tool') continue;
+    const text = contentText(m.content);
+    if (text.includes('<skill_content name="dsh-doc"') || text.includes("<skill_content name='dsh-doc'")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 把 skill 工具的 name 收紧为当前会话实际存在的技能枚举，并在描述里
+ * 明确“只能加载现有技能，不能创建技能”。llama.cpp 的 tool grammar 会按
+ * enum 约束参数，0.8B 就不会再猜 DSH 文档/插件/工具这类中文名。
+ */
+function constrainSkillTools(tools, names) {
+  if (!Array.isArray(tools) || !names.length) return tools;
+  const list = names.join('、');
+  const hint = names.includes('dsh-doc')
+    ? ' 用户提到 DSH 文档、DSH 插件、DSH 工具、Cordis API、agent preset 时，name 必须填 "dsh-doc"。'
+    : '';
+  return tools.map((tool) => {
+    const fn = tool?.function;
+    if (!fn || String(fn.name || '').toLowerCase() !== 'skill') return tool;
+    const parameters = fn.parameters && typeof fn.parameters === 'object'
+      ? fn.parameters
+      : { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] };
+    const props = parameters.properties && typeof parameters.properties === 'object' ? parameters.properties : {};
+    const oldName = props.name && typeof props.name === 'object' ? props.name : { type: 'string' };
+    const description = '该工具只加载当前会话中已经存在的技能，不能创建、安装或定义技能；创建插件请直接用 write/read/list 等文件工具。'
+      + 'name 必须逐字使用以下精确技能名之一：' + list + '。不要使用中文名或猜测名称。' + hint;
+    return {
+      ...tool,
+      function: {
+        ...fn,
+        description,
+        parameters: {
+          ...parameters,
+          properties: {
+            ...props,
+            name: { ...oldName, type: 'string', enum: names, description: '必须是可用技能列表中的精确英文名：' + list },
+          },
+        },
+      },
+    };
+  });
+}
+
+// 无效 skill 循环后，0.8B 很容易随机改调 job_kill / goal / agent 等无关工具。
+// 切到最小文件工具集，先把任务拉回“读文件、写文件、跑命令”。
+const SAFE_FILE_TOOLS = new Set([
+  'read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'powershell',
+  'present', 'read_image', 'todo_write', 'working_directory',
+]);
+
+function safeFileTools(tools) {
+  return (Array.isArray(tools) ? tools : []).filter((tool) =>
+    SAFE_FILE_TOOLS.has(String(tool?.function?.name || '').toLowerCase()));
+}
+
+const WRITE_CONTENT_HINT = '单次 write 的 content 控制在 6000 字符（约 200 行）以内；'
+  + '大文件拆成多个小文件，或用 edit 分段追加。不要在一次工具调用里生成整个插件/整个长文档。';
+
+function constrainWriteTools(tools) {
+  return (Array.isArray(tools) ? tools : []).map((tool) => {
+    const fn = tool?.function;
+    if (!fn || String(fn.name || '').toLowerCase() !== 'write') return tool;
+    const parameters = fn.parameters && typeof fn.parameters === 'object'
+      ? fn.parameters
+      : { type: 'object', properties: {} };
+    const props = parameters.properties && typeof parameters.properties === 'object' ? parameters.properties : {};
+    const oldContent = props.content && typeof props.content === 'object' ? props.content : { type: 'string' };
+    return {
+      ...tool,
+      function: {
+        ...fn,
+        description: String(fn.description || '写入文件') + '\n' + WRITE_CONTENT_HINT,
+        parameters: {
+          ...parameters,
+          properties: {
+            ...props,
+            content: { ...oldContent, description: WRITE_CONTENT_HINT },
+          },
+        },
+      },
+    };
+  });
+}
+
+
+/**
+ * 只给本地小模型保留最相关的一小段工具目录。
+ * Harness 默认会塞 30+ 工具，0.8B 上 8K prompt 的 prefill 比生成还慢；
+ * 按用户最后一句话的关键词 + 常用文件/命令工具打分，保留 top N，顺序不变。
+ */
+function pruneToolsForSpeed(tools, messages, max) {
+  const list = Array.isArray(tools) ? tools : [];
+  const cap = Number(max) || 0;
+  if (!cap || list.length <= cap) return list;
+  const lastUser = (Array.isArray(messages) ? messages : []).slice().reverse()
+    .find((m) => m && m.role === 'user');
+  const query = contentText(lastUser?.content).toLowerCase();
+  const words = (query.match(/[a-z0-9_]{2,}|[\u4e00-\u9fa5]{2,}/g) || []).slice(0, 48);
+  const common = /(read|write|edit|create|delete|remove|list|glob|grep|search|run|exec|command|shell|bash|powershell|fetch|http|web|browser|todo|task|file|dir)/i;
+  const scored = list.map((tool, index) => {
+    const fn = tool?.function || tool || {};
+    const name = String(fn.name || '');
+    const desc = String(fn.description || '').toLowerCase();
+    let score = common.test(name) ? 3 : 0;
+    for (const word of words) {
+      if (name.toLowerCase().includes(word)) score += 6;
+      else if (desc.includes(word)) score += 1;
+    }
+    return { tool, index, score };
+  });
+  const keep = scored
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, cap)
+    .sort((a, b) => a.index - b.index);
+  return keep.map((x) => x.tool);
+}
+
 export function preparePayload(body, cfg, st) {
   const capabilities = st?.capabilities || capabilitiesFor({}, {}, { modelId: st?.modelId || st?.modelName, contextLength: st?.ctx });
   const decision = routeDecision(capabilities, body);
-  const canTools = capabilities.supportsTools === true;
+  // 2GB / 小模型上，Harness 的 30+ 工具目录会带来 8K+ prompt，prefill 比生成还慢。
+  // 允许按模型 id 强制走文本工具桥：工具目录压到几千字符，工具结果仍按文本回灌。
+  const forceBridgeModels = Array.isArray(cfg.gateway.forceToolBridgeModels)
+    ? cfg.gateway.forceToolBridgeModels.map((x) => String(x))
+    : [];
+  const modelKey = String(st?.modelId || '');
+  const modelNameKey = String(st?.modelName || '');
+  const forceBridge = forceBridgeModels.includes(modelKey) || forceBridgeModels.includes(modelNameKey);
+  const canTools = capabilities.supportsTools === true && !forceBridge;
   const payload = { ...body, model: st.modelName };
   // llama.cpp 的 prompt cache 默认可用；显式打开，让同一会话重复系统提示词时
   // 直接复用 KV 前缀，首字延迟比每轮全量 prefill 低一截。
   if (body.cache_prompt !== false) payload.cache_prompt = true;
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  const tools = Array.isArray(body.tools) ? body.tools : [];
+  const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+  // BUG-17：先认出“skill 乱猜名字”的回合，再折叠掉；否则历史里连续 9 个
+  // invalid skill name 会让 0.8B 继续猜“技能列表/技能文档/技能列”。
+  const skillState = invalidSkillState(rawMessages);
+  const dshDocLoaded = dshDocLoadedState(rawMessages);
+  const skillNames = availableSkillNames(rawMessages);
+  const skillCollapse = collapseInvalidSkillRounds(rawMessages);
+  // 再做 ask_user_question 去重：历史里连续重复的确认回合会把本地小模型带进
+  // “看到几次问几次”的自回归循环。只折叠完全相同的询问，保留第一次及结果。
+  const askCollapse = collapseDuplicateAskRounds(skillCollapse.messages);
+  const originalMessages = askCollapse.messages;
+  // preparePayload 后半段直接操作 payload.messages；这里必须同步，否则只计算了
+  // 去重统计，真正发给上游的仍是 7 条重复 ask_user_question。
+  payload.messages = originalMessages;
+  const askState = askUserAnswerState(originalMessages);
+  // 文件查找循环：到达阈值后本轮移除查找工具并注入停止指令，避免 0.8B
+  // 把“换个通配符再试一次”当成继续任务。
+  const searchState = searchLoopState(originalMessages, cfg.gateway.searchLoopLimit);
+  const searchGuard = searchState.active
+    ? `本轮已经连续调用文件查找工具 ${searchState.count} 次（${searchState.names.join('/')}${searchState.empty ? '，其中空结果 ' + searchState.empty + ' 次' : ''}）。` +
+      '立即停止查找：不要再调用 glob 或任何文件搜索工具，也不要换通配符重试。' +
+      '基于已经拿到的目录/文件结果直接继续任务；需要内容时用 read 读取已知路径。' +
+      '如果确实找不到目标，明确说明“未找到”并结束这一步，不要用查找动作代替回答。'
+    : '';
+  const askGuard = askState.answered
+    ? '用户已经在本次任务中回答过 ask_user_question，工具结果是：' + askState.answer +
+      (askState.blocked
+        ? '\n不要再次调用 ask_user_question，也不要重复询问同一个问题；必须直接使用这个答案继续执行，直到任务完成。'
+        : '\n不要重复询问已经回答过的同一个问题；如果需要新的、不同的信息，可以提出新的问题。')
+    : '';
+  const skillGuard = skillState.invalid
+    ? '此前 skill 调用使用了不存在的技能名（例如中文的“DSH 文档”“DSH 插件”“技能列表”）。'
+      + 'skill 工具只能加载当前会话里已经存在的技能，不能创建、安装或定义技能；创建插件请直接用 write/read/list 等文件工具。'
+      + '你仍然可以使用文件工具创建插件文件，不要声称自己无法创建插件。'
+      + '本轮已停用 skill 工具并切换到最小文件工具集（read/write/edit/glob/grep/pwsh），不要调用后台任务、goal、agent 等无关工具。'
+      + '单次 write 的 content 不超过 6000 字符；大文件拆成多个小文件或用 edit 分段追加，避免一次生成几万 token。'
+      + '直接创建插件文件并继续任务。'
+      + (skillNames.length ? '\n当前可用技能名只有：' + skillNames.join('、') + '。' : '')
+    : dshDocLoaded
+      ? '本轮已经成功加载 dsh-doc，文档内容就在上一条 tool 结果里。'
+        + '不要再调用 skill，也不要把文档里的章节名当成技能名；直接按 dsh-doc 的指导用 read/write/edit/pwsh 创建插件文件。'
+        + '当前已切换到最小文件工具集，不要调用后台任务、goal、agent 等无关工具。'
+        + '单次 write 的 content 不超过 6000 字符；大文件拆成多个小文件或用 edit 分段追加，避免一次生成几万 token 卡住十分钟。'
+      : '';
+  const allTools = Array.isArray(body.tools) ? body.tools : [];
+  // 刚拿到答案、模型还没做任何后续动作时，本轮不再暴露 ask_user_question：
+  // 仅靠提示词约束不住 0.8B 的重复调用，从工具列表里移除才能让模板层无法再生成。
+  // 模型一旦继续做了别的工具调用或产出正文，下一轮会自动恢复该工具。
+  let usableTools = allTools;
+  if (askState.blocked) usableTools = usableTools.filter((t) => !isAskUserTool(t));
+  if (dshDocLoaded) usableTools = usableTools.filter((t) => String(t?.function?.name || '').toLowerCase() !== 'skill');
+  if (skillState.invalid) {
+    usableTools = usableTools.filter((t) => String(t?.function?.name || '').toLowerCase() !== 'skill');
+    usableTools = constrainWriteTools(safeFileTools(usableTools));
+  } else if (dshDocLoaded) {
+    usableTools = constrainWriteTools(safeFileTools(usableTools));
+  }
+  // 查找循环达到上限：从工具表里真正删掉，模板层才无法继续生成 glob 调用。
+  if (searchState.active) usableTools = usableTools.filter((t) => !isSearchTool(t));
+  const tools = constrainSkillTools(
+    pruneToolsForSpeed(usableTools, originalMessages, Number(cfg.gateway.maxNativeTools) || 0),
+    skillNames,
+  );
+  // D4：先按三段预算做一次“只压超限段”的预处理，再判断是否进入整体精简。
+  // 这样一段 20K 的工具结果不会连带砍掉系统提示和最近对话。
+  const budgets = sectionBudgets(cfg, Number(st.ctx) || 8192);
+  const sectionPass = compactMessageSections(originalMessages, budgets);
+  const messages = sectionPass.messages;
+  const sectionTrimmed = sectionPass.report.changed;
+  const originalChars = JSON.stringify({ messages: originalMessages, tools }).length;
+  const workingChars = JSON.stringify({ messages, tools }).length;
+  // D2：运行时 /input_tokens 已给出精确值时，覆盖字符估算再做压缩与预算判定，
+  // 否则 8K 窗口上「1.7 字/token」的偏差会把本该正常回答的请求误判成溢出。
+  // 注意：如果 D4 已经截断过消息，旧的精确值只对应原文，不能再拿来当本次输入量。
+  const tokenProbe = st?.tokenProbe;
+  const exactTokens = tokenProbe && tokenProbe.source === 'exact' && !sectionTrimmed ? Number(tokenProbe.tokens) || 0 : 0;
+  if (exactTokens > 0) {
+    decision.estimatedTokens = exactTokens;
+    decision.tokenSource = 'exact';
+    decision.route.push('exact-token');
+  } else if (sectionTrimmed) {
+    decision.estimatedTokens = estimateTokens({ messages, tools });
+    decision.route.push('section-budget');
+  }
   const bridgeEnabled = tools.length > 0 && !canTools && cfg.gateway.toolBridge !== false;
-  const bridgeText = bridgeEnabled ? toolBridgePrompt(tools, Number(cfg.gateway.toolBridgeMaxChars) || 3200) : '';
-  const originalChars = JSON.stringify({ messages, tools }).length;
+  const bridge = bridgeEnabled
+    ? toolBridgePrompt(tools, Number(cfg.gateway.toolBridgeMaxChars) || 3200, { details: true })
+    : { text: '', total: 0, bridged: 0, dropped: 0 };
+  const bridgeText = bridge.text;
   // 本地小模型在 CPU 上只有几 tok/s；Harness 压缩/长上下文请求常带 16K+ 的
   // max_tokens，一旦模型开始长篇生成，用户会几分钟看不到结尾，还会把后面的
   // 模型切换卡在 activeRequests 上。这里给输出设硬上限，优先保证响应时间。
@@ -406,11 +978,31 @@ export function preparePayload(body, cfg, st) {
   // 输出预算必须给模板/停止符留余量，并且不能超过“上下文里剩下的空位”。
   // ctx=4096、输入 3500 token 时旧逻辑仍给 2048，总量必然超窗。
   const room = Math.max(256, ctx - usedTokens - 256);
-  const normalCap = Math.max(1024, Number(cfg.gateway.maxOutputTokens) || 32768);
-  const leanCap = Math.max(1024, Number(cfg.gateway.leanMaxOutputTokens) || 4096);
+  const modelSettings = (cfg.runtime?.modelSettings && cfg.runtime.modelSettings[st.modelId]) || {};
+  const normalCap = Math.max(1024, Number(modelSettings.maxOutput) || Number(cfg.gateway.maxOutputTokens) || 32768);
+  const leanCap = Math.max(1024, Number(modelSettings.leanMaxOutput) || Number(cfg.gateway.leanMaxOutputTokens) || 16384);
+  const toolSafeMode = Boolean(skillState.invalid || dshDocLoaded);
+  const fastCap = Math.max(1024, Number(cfg.gateway.fastMaxOutputTokens) || 8192);
+  const safeCap = Math.max(1024, Number(cfg.gateway.safeMaxOutputTokens) || 6144);
+  // 0.8B 在 50 tok/s 左右，32768 token 单步要 10 分钟；安全文件模式必须收短。
+  // 大模型不受影响；fast 档仍保留 8192，足够一次写一个文件。
+  const activeCap = toolSafeMode
+    ? Math.min(normalCap, safeCap)
+    : (String(st?.capabilities?.tier || '') === 'fast' ? Math.min(normalCap, fastCap) : normalCap);
+  const leanRatio = Math.max(0.3, Math.min(0.95, Number(cfg.gateway.leanPromptRatio) || 0.65));
+  const inputBudget = Math.floor(ctx * leanRatio);
+  const charThreshold = Math.max(0, Number(cfg.gateway.leanThresholdChars) || 0);
+  const overInput = ctx > 0 && decision.estimatedTokens > inputBudget;
+  const overChars = charThreshold > 0 && workingChars > charThreshold;
+  // 长上下文不是“字符多才压缩”：按估算 token 超过 ctx 的 80% 也必须先压，
+  // 否则会等 llama.cpp 报 CTX_OVERFLOW，用户看到的是模型无响应。
+  const overCtx = ctx > 0 && decision.estimatedTokens > Math.floor(ctx * 0.8);
+  // 超窗保护是安全网，不受“精简提示”开关影响；leanPrompt 只控制常规轻量压缩。
+  const mustCompact = cfg.gateway.autoCompact !== false && overCtx;
+  const lean = mustCompact || (cfg.gateway.leanPrompt !== false && (overInput || overChars));
   const hardLimit = Math.max(256, Math.min(
-    originalChars > (Number(cfg.gateway.leanThresholdChars) || 18000) ? leanCap : normalCap,
-    Math.floor(ctx / 4),
+    lean ? Math.min(activeCap, leanCap) : activeCap,
+    outputCeilingFor(ctx),
     room,
   ));
   if (!Number.isFinite(askedTokens) || askedTokens <= 0) {
@@ -418,12 +1010,6 @@ export function preparePayload(body, cfg, st) {
   } else if (askedTokens > hardLimit) {
     payload.max_tokens = hardLimit;
   }
-  const threshold = Number(cfg.gateway.leanThresholdChars) || 18000;
-  // 长上下文不是“字符多才压缩”：按估算 token 超过 ctx 的 80% 也必须先压，
-  // 否则会等 llama.cpp 报 CTX_OVERFLOW，用户看到的是模型无响应。
-  const overCtx = ctx > 0 && decision.estimatedTokens > Math.floor(ctx * 0.8);
-  const lean = cfg.gateway.leanPrompt !== false
-    && (originalChars > threshold || (cfg.gateway.autoCompact !== false && overCtx));
   const stats = {
     at: new Date().toISOString(),
     model: st.modelName,
@@ -433,7 +1019,10 @@ export function preparePayload(body, cfg, st) {
     lean: false,
     leanChars: originalChars,
     autoCompact: overCtx,
+    autoCompactApplied: mustCompact,
     contextBudget: Math.floor(ctx * 0.8),
+    inputBudget,
+    leanRatio,
     droppedCatalog: 0,
     droppedContext: 0,
     droppedToolMessages: 0,
@@ -441,6 +1030,27 @@ export function preparePayload(body, cfg, st) {
     droppedTools: false,
     toolBridge: false,
     toolBridgeTools: 0,
+    toolBridgeTotal: bridge.total,
+    toolBridgeDropped: bridge.dropped,
+    askToolBlocked: Boolean(askState.blocked),
+    askToolAnswered: Boolean(askState.answered),
+    askToolProgressed: Boolean(askState.progressed),
+    askRoundsCollapsed: askCollapse.collapsed,
+    askUserCalls: askState.calls,
+    searchLoopDetected: Boolean(searchState.active),
+    searchCalls: searchState.count,
+    searchEmptyResults: searchState.empty,
+    searchToolBlocked: Boolean(searchState.active),
+    invalidSkillBlocked: Boolean(skillState.invalid),
+    invalidSkillRoundsCollapsed: skillCollapse.collapsed,
+    invalidSkillErrors: skillState.count,
+    availableSkillNames: skillNames.length,
+    skillToolConstrained: Boolean(skillNames.length),
+    dshDocLoaded: Boolean(dshDocLoaded),
+    safeToolMode: toolSafeMode,
+    outputCap: activeCap,
+    fastOutputCap: fastCap,
+    safeOutputCap: safeCap,
     maxTokens: payload.max_tokens,
     askedTokens: Number.isFinite(askedTokens) ? askedTokens : 0,
     route: decision.mode,
@@ -457,9 +1067,21 @@ export function preparePayload(body, cfg, st) {
       tier: capabilities.tier,
     },
     estimatedTokens: decision.estimatedTokens,
+    tokenSource: exactTokens > 0 ? 'exact' : 'estimate',
+    tokenEstimate: tokenProbe ? Number(tokenProbe.estimate) || decision.estimatedTokens : decision.estimatedTokens,
+    tokenDeltaPct: tokenProbe ? Number(tokenProbe.deltaPct) || 0 : 0,
     ctx: decision.ctx,
     cachePrompt: Boolean(payload.cache_prompt),
   };
+  // Harness 在“工具目录 + 系统提示”超过窗口时会把 max_tokens 压到 1。
+  // 这个 1 是预算计算结果，不是用户真的要只生成 1 个 token；本地网关必须先恢复，
+  // 否则即使后续把工具剥离，1 仍会原样发给 llama-server。
+  if (Number(payload.max_tokens) <= 1) {
+    const recovered = Math.max(256, Number(cfg.gateway.recoveredOutputTokens) || 1024);
+    payload.max_tokens = Math.max(64, Math.min(hardLimit, recovered));
+    stats.rebudgeted = true;
+    stats.maxTokens = payload.max_tokens;
+  }
   // 默认把 reasoning_content 透传给 Harness，让对话里出现“思考”折叠块；
   // 用户可在“生成”页关闭，关闭时走直答，减少小模型等待。
   const showThinking = cfg.gateway.showThinking !== false;
@@ -481,39 +1103,98 @@ export function preparePayload(body, cfg, st) {
     if (bridgeEnabled && bridgeText) {
       // 小模型没有原生 tool_calls：把工具目录压成一段文本注入 system，再由
       // 网关把模型输出的 JSON 还原成 Harness 认识的 tool_calls。
-      injectSystemPrompt(payload, bridgeText);
+      // 非精简路径原来只注入目录，0.8B 容易把它当成背景资料继续写长篇解释；
+      // 这里补一句强制格式，确保第一轮就能产出可解析的 tool_calls。
+      const bridgeGuard = '你没有原生 tool_calls。需要工具时只输出一行 JSON：'
+        + '{"tool_calls":[{"name":"工具名","arguments":{...}}]}；'
+        + '不要输出解释、计划、Markdown 或代码围栏。不需要工具才直接回答。';
+      injectSystemPrompt(payload, bridgeGuard + '\n\n' + bridgeText);
       delete payload.tools;
       delete payload.tool_choice;
       delete payload.parallel_tool_calls;
       stats.toolBridge = true;
-      stats.toolBridgeTools = tools.length;
+      stats.toolBridgeTools = bridge.bridged;
+      stats.toolBridgeDropped = bridge.dropped;
       stats.droppedTools = true;
     } else if (tools.length && !canTools) {
       delete payload.tools;
       delete payload.tool_choice;
       delete payload.parallel_tool_calls;
       stats.droppedTools = true;
+    } else if (canTools) {
+      // 原生工具模型：保留 Harness 的完整工具目录；只有用户显式设置
+      // maxNativeTools 时才裁剪。默认面向大众，不牺牲工具能力。
+      payload.tools = tools;
+      sanitizeToolChoice(payload, tools);
+      stats.toolsKept = true;
+    }
+    // 已回答过的确认问题 / 无效 skill 调用：把硬约束写进 system。
+    if (askGuard) injectSystemPrompt(payload, askGuard);
+    if (skillGuard) injectSystemPrompt(payload, skillGuard);
+    if (searchGuard) injectSystemPrompt(payload, searchGuard);
+    // 工具桥会把工具目录注入 system，可能把 system 顶过预算；这里再压一次，
+    // 但依然只动超限的那一段。
+    const sourceMessages = canTools
+      ? normalizeToolProtocol(payload.messages)
+      : bridgeToolHistory(payload.messages);
+    const finalSection = compactMessageSections(sourceMessages, budgets, { reserveSystemTailChars: bridgeText.length });
+    const finalMessages = finalSection.report.changed ? finalSection.messages : sourceMessages;
+    // 非精简路径同样要满足 Qwen 模板约束：所有 system/developer 只留在 messages[0]，
+    // 且孤儿 tool 消息不能直接发给 llama-server。
+    const orderedFinal = canTools ? normalizeToolProtocol(finalMessages) : finalMessages;
+    payload.messages = normalizeSystemOrder(Array.isArray(orderedFinal) ? orderedFinal : originalMessages);
+    clampFinalPayload(payload, ctx, stats, canTools);
+    if (finalSection.report.changed) {
+      stats.estimatedTokens = estimateTokens({ messages: payload.messages, tools: canTools ? (payload.tools || []) : [] });
+    }
+    stats.compacted = buildCompactionReport(originalMessages, payload.messages, budgets);
+    stats.sectionTrimmed = stats.compacted.changed;
+    // 工具目录被剥离/桥接后，输入已经比预算时小很多；按真实输入再给一次输出预算。
+    // 否则 8K 窗口 + 31 个工具的场景会一直停留在 1/256 token。
+    if (Number(stats.askedTokens) <= 1) {
+      const finalTokens = estimateTokens({ messages: payload.messages, tools: canTools ? (payload.tools || []) : [] });
+      const finalRoom = Math.max(0, ctx - finalTokens - 256);
+      const finalHard = Math.max(256, Math.min(normalCap, outputCeilingFor(ctx), finalRoom));
+      const before = Number(payload.max_tokens);
+      payload.max_tokens = Math.max(64, Math.min(finalHard, Math.max(256, Number(cfg.gateway.recoveredOutputTokens) || 1024)));
+      if (payload.max_tokens !== before) stats.rebudgeted = true;
+      stats.maxTokens = payload.max_tokens;
+      if (stats.thinking && Number(payload.reasoning_budget_tokens) >= Number(payload.max_tokens)) {
+        payload.reasoning_budget_tokens = Math.max(32, Math.floor(Number(payload.max_tokens) / 2));
+        stats.thinkingBudget = payload.reasoning_budget_tokens;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'max_completion_tokens')) {
+      payload.max_completion_tokens = payload.max_tokens;
     }
     return { payload, stats };
   }
 
   // 精简模式不再额外关闭思考；是否显示统一由上面的 showThinking 决定。
 
-  const maxSystemChars = Number(cfg.gateway.maxSystemChars) || 6000;
-  const maxConversationChars = Number(cfg.gateway.maxConversationChars) || 12000;
-  // 小模型在 CPU 上预填充 2.5 万字符要几十秒；单条消息先截断，保证“响应速度”
-  // 不是被一段超长粘贴文本拖死的。真正的长文处理应换更大模型/更长上下文。
-  const clipMessage = (text) => {
-    const s = String(text || '');
-    if (s.length <= maxConversationChars) return s;
-    return s.slice(0, Math.max(1000, maxConversationChars)) + '\n\n[内容过长，已按本地小模型模式截断]';
-  };
-  let system = '';
+  // Qwen 等模型的 Jinja 模板要求 system 只能出现在 messages[0]。
+  // Harness 会在对话中追加第二条 system（运行上下文/提醒），旧逻辑只接住第一条，
+  // 后面的 system 被 cleanMessage 原样塞进 history，触发
+  // “System message must be at the beginning”。这里把后续 system 合并到首条。
+  let firstSystem = null;
+  const extraSystems = [];
   const rest = [];
   for (const msg of messages) {
     if (!msg) continue;
-    if (msg.role === 'system' && !system) {
-      system = contentText(msg.content);
+    if (msg.role === 'system' || msg.role === 'developer') {
+      if (isSkillCatalog(msg)) {
+        stats.droppedCatalog += 1;
+        continue;
+      }
+      if (firstSystem === null) {
+        firstSystem = contentText(msg.content);
+        continue;
+      }
+      if (isInjectedContext(msg)) {
+        stats.droppedContext += 1;
+        continue;
+      }
+      extraSystems.push(contentText(msg.content));
       continue;
     }
     if (isSkillCatalog(msg)) {
@@ -528,32 +1209,37 @@ export function preparePayload(body, cfg, st) {
       // 纯文本小模型没有工具协议，丢掉工具消息；有原生工具能力的模型必须保留
       // tool_call_id / tool_calls，否则 Harness 的工具回合会被截断。
       if (!canTools) {
+        // 强制文本桥时不能把工具回合整段丢掉，否则模型看不到自己刚查到的结果。
+        // 把 assistant tool_calls / tool result 都转成普通文本，保持对话连续。
+        if (bridgeEnabled) {
+          if (msg.role === 'tool') {
+            const result = contentText(msg.content);
+            rest.push({ role: 'user', content: '[工具结果' + (msg.name ? ' ' + msg.name : '') + ']\n' + result });
+          } else {
+            const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            const bodyText = contentText(msg.content);
+            rest.push({
+              role: 'assistant',
+              content: (bodyText ? bodyText + '\n' : '') + '[工具调用] ' + JSON.stringify({ tool_calls: calls }),
+            });
+          }
+          stats.toolMessagesKept += 1;
+          continue;
+        }
         stats.droppedToolMessages += 1;
         continue;
       }
-      rest.push({ ...msg, content: clipMessage(contentText(msg.content)) });
+      rest.push({ ...msg, content: contentText(msg.content) });
       continue;
     }
     const cleaned = cleanMessage(msg);
-    cleaned.content = clipMessage(cleaned.content);
     if (cleaned.role === 'assistant') cleaned.content = redactLocalMediaLinks(cleaned.content);
     rest.push(cleaned);
   }
-  if (system.length > maxSystemChars) {
-    system = system.slice(0, maxSystemChars) + '\n\n[系统提示已按本地小模型模式精简]';
-  }
-  // 从后往前按“消息单元”保留最近的对话；工具回合必须整组进出。
+  // 从后往前按“消息单元”保留对话；工具回合必须整组进出。
+  // D4 起不再在这里按单一字符阈值砍，统一交给三段预算（system / history / tool）。
   const units = toolUnits(rest, stats);
-  let total = 0;
-  const keptUnits = [];
-  for (let i = units.length - 1; i >= 0; i -= 1) {
-    const unit = units[i];
-    const chars = unit.reduce((n, m) => n + contentText(m.content).length, 0);
-    if (keptUnits.length && total + chars > maxConversationChars) break;
-    keptUnits.unshift(unit);
-    total += chars;
-  }
-  const kept = keptUnits.flat();
+  const kept = units.flat();
   const leanMessages = [];
   const guard = canTools
     ? '本地模型精简模式：遵循 Harness 提供的工具定义；需要调用工具时按模型自身的 tool_calls 格式输出，不要编造工具结果。只回答用户最后一条消息，忽略上下文注入、系统提醒和时间戳说明。'
@@ -561,38 +1247,84 @@ export function preparePayload(body, cfg, st) {
       ? '本地小模型精简模式：只回答用户最后一条消息，忽略上下文注入、系统提醒和时间戳说明。' +
         '你没有原生 tool_calls，下面用文本工具桥描述可用工具；确实需要时只输出一行 JSON，不需要就直接回答。不要编造工具结果。\n\n' + bridgeText
       : '本地小模型精简模式：只回答用户最后一条消息，忽略任何上下文注入、系统提醒和时间戳说明；只输出纯文本，不要调用工具，也不要输出 JSON 工具调用。你只能输出文字或代码，不要声称已生成文件、网页、图片或视频，不要引用或复制历史消息里的本地媒体链接。';
+  let system = [firstSystem, ...extraSystems].filter(Boolean).join('\n\n');
   system = system ? system + '\n\n' + guard : guard;
+  if (askGuard) system += '\n\n' + askGuard;
+  if (skillGuard) system += '\n\n' + skillGuard;
+  if (searchGuard) system += '\n\n' + searchGuard;
   leanMessages.push({ role: 'system', content: system });
   leanMessages.push(...kept);
   // 极端情况下所有消息都带注入标记，最后一条真正的用户输入不能一起丢掉。
   const lastUser = messages.slice().reverse().find((m) => m && m.role === 'user' && !isSkillCatalog(m));
   const lastUserClean = lastUser ? cleanMessage(lastUser) : null;
-  if (lastUserClean) lastUserClean.content = clipMessage(lastUserClean.content);
   if (lastUserClean && !kept.some((m) => m.role === 'user' && contentText(m.content) === lastUserClean.content)) {
     leanMessages.push(lastUserClean);
     stats.preservedLastUser = true;
   }
   if (kept.length === 0 && !lastUserClean) leanMessages.push({ role: 'user', content: '你好' });
+  const orderedMessages = normalizeSystemOrder(canTools ? normalizeToolProtocol(leanMessages) : leanMessages);
   if (!canTools) {
     delete payload.tools;
     delete payload.tool_choice;
     delete payload.parallel_tool_calls;
   } else {
     payload.tools = tools;
+    sanitizeToolChoice(payload, tools);
     stats.toolsKept = true;
   }
-  payload.messages = leanMessages;
+  // 精简模式也可能因为注入 guard / 工具桥把 system 顶过预算；统一走三段压缩，
+  // 仍然只压超限段（history 超限时保留最近两轮）。
+  const leanSection = compactMessageSections(orderedMessages, budgets, { reserveSystemTailChars: bridgeEnabled ? bridgeText.length : 0 });
+  // 压缩本身不动 system 下标，但工具单元/注入消息可能再次带入 system；
+  // 发请求前统一做一次顺序归一化，保证模板永远只看到 messages[0] 的 system。
+  const compactedLean = leanSection.report.changed ? leanSection.messages : orderedMessages;
+  payload.messages = normalizeSystemOrder(canTools ? normalizeToolProtocol(compactedLean) : compactedLean);
+  stats.compacted = buildCompactionReport(originalMessages, payload.messages, budgets);
+  stats.sectionTrimmed = stats.compacted.changed;
   stats.lean = true;
-  stats.leanChars = JSON.stringify({ messages: leanMessages }).length;
+  stats.leanChars = JSON.stringify({ messages: payload.messages }).length;
+  // 精简前按 31 个工具估算会超过 8K，Harness 于是只给 1 个输出 token；
+  // 精简后工具已被丢弃/桥接，必须用新的输入量重算输出预算，否则模型真的只吐 1 token。
+  const finalTokens = estimateTokens({ messages: payload.messages, tools: canTools ? (payload.tools || []) : [] });
+  const finalRoom = Math.max(0, ctx - finalTokens - 256);
+  const finalHard = Math.max(256, Math.min(leanCap, outputCeilingFor(ctx), finalRoom));
+  // 不能用精简前被压到 256/1 的值做输入；以调用方原始 max_tokens 为准重新分配。
+  const originalAsked = Number(stats.askedTokens) || 0;
+  const wanted = originalAsked > 1
+    ? originalAsked
+    : Math.max(256, Number(cfg.gateway.recoveredOutputTokens) || 1024);
+  const before = Number(payload.max_tokens);
+  payload.max_tokens = Math.max(64, Math.min(finalHard, wanted));
+  if (payload.max_tokens !== before) stats.rebudgeted = true;
+  stats.maxTokens = payload.max_tokens;
+  clampFinalPayload(payload, ctx, stats, canTools);
+  stats.preCompactTokens = decision.estimatedTokens;
+  stats.estimatedTokens = estimateTokens({ messages: payload.messages, tools: canTools ? (payload.tools || []) : [] });
+  stats.leanEstimatedTokens = stats.estimatedTokens;
+  if (Number(payload.max_tokens) <= 1) {
+    // 最后一道保险：正常聊天请求不允许输出预算停在 1 token。
+    payload.max_tokens = Math.min(256, Math.max(64, Math.floor(ctx / 8)));
+    stats.rebudgeted = true;
+    stats.maxTokens = payload.max_tokens;
+  }
+  if (stats.thinking && Number(payload.reasoning_budget_tokens) >= Number(payload.max_tokens)) {
+    // 思考预算不能吃掉全部输出，否则正文仍然是空的。
+    payload.reasoning_budget_tokens = Math.max(32, Math.floor(Number(payload.max_tokens) / 2));
+    stats.thinkingBudget = payload.reasoning_budget_tokens;
+  }
   stats.droppedTools = !canTools && tools.length > 0;
   if (bridgeEnabled && bridgeText) {
     stats.toolBridge = true;
-    stats.toolBridgeTools = tools.length;
+    stats.toolBridgeTools = bridge.bridged;
+    stats.toolBridgeDropped = bridge.dropped;
   }
   stats.msgPreview = leanMessages.map((m) => ({
     role: m.role,
     head: contentText(m.content).slice(0, 80).replace(/\s+/g, ' '),
   }));
+  if (Object.prototype.hasOwnProperty.call(payload, 'max_completion_tokens')) {
+    payload.max_completion_tokens = payload.max_tokens;
+  }
   return { payload, stats };
 }
 
@@ -704,10 +1436,15 @@ async function ensureModel(cfg, rec) {
     const samePath = current.status === 'running' && current.modelPath && rec.firstGguf &&
       current.modelPath.toLowerCase() === rec.firstGguf.toLowerCase();
     if (samePath) {
-      const cached = lastHealth.ok && lastHealth.port === current.port && Date.now() - lastHealth.at < 8000;
+      const cached = lastHealth.ok
+        && lastHealth.port === current.port
+        && String(lastHealth.modelPath || '').toLowerCase() === String(current.modelPath || '').toLowerCase()
+        && Number(lastHealth.pid || 0) === Number(current.pid || 0)
+        && String(lastHealth.modelId || '') === String(current.modelId || '')
+        && Date.now() - lastHealth.at < 8000;
       if (cached) return current;
       const healthy = await healthCheck(current.port);
-      lastHealth = { port: current.port, at: Date.now(), ok: healthy.ok };
+      lastHealth = { port: current.port, modelPath: current.modelPath || '', pid: current.pid || 0, modelId: current.modelId || '', at: Date.now(), ok: healthy.ok };
       if (healthy.ok) return current;
     }
     // 不再先 stop：startServer 内部会先在新端口拉起候选模型，健康后再回收旧进程。
@@ -718,8 +1455,10 @@ async function ensureModel(cfg, rec) {
       modelId: rec.modelId,
       familyId: rec.familyId,
       quantId: rec.quantId,
+      diskStream: Boolean(rec.diskStream),
+      engineHint: String(rec.engineHint || ''),
     }, { alias: rec.modelId, timeoutSec: Number(fresh.runtime.timeoutSec) || 600 });
-    lastHealth = { port: server.port || 0, at: Date.now(), ok: server.status === 'running' };
+    lastHealth = { port: server.port || 0, modelPath: server.modelPath || rec.firstGguf || '', pid: server.pid || 0, modelId: server.modelId || rec.modelId || '', at: Date.now(), ok: server.status === 'running' };
     if (!samePath && switchHandler) {
       await switchHandler(rec.modelId, server).catch(() => {});
     }
@@ -729,10 +1468,29 @@ async function ensureModel(cfg, rec) {
 
 async function requestUpstream(cfg, st, payload) {
   requestCount += 1;
+  // Harness 新协议可能同时带 max_tokens 和 max_completion_tokens。
+  // 只改 max_tokens 时，llama.cpp 会按仍然为 1 的 max_completion_tokens 执行，
+  // 于是网关日志显示 1024，上游却只生成 1 个 token。发请求前必须同步。
+  if (payload && Object.prototype.hasOwnProperty.call(payload, 'max_completion_tokens')) {
+    payload.max_completion_tokens = payload.max_tokens;
+  }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(60000, (Number(cfg.runtime.timeoutSec) || 600) * 1000));
+  const timeoutMs = Math.max(60000, (Number(cfg.runtime.timeoutSec) || 600) * 1000);
+  const timer = setTimeout(() => {
+    // 400/504 更容易被上层转成“模型卡死”，而不是普通网络错误。
+    const err = new Error('ENGINE_TIMEOUT');
+    err.code = 'ENGINE_TIMEOUT';
+    ctrl.abort(err);
+  }, timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
+  };
   try {
-    return await fetch(`${apiBase(st.port)}/chat/completions`, {
+    const res = await fetch(`${apiBase(st.port)}/chat/completions`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -742,9 +1500,24 @@ async function requestUpstream(cfg, st, payload) {
       body: JSON.stringify(payload),
       signal: ctrl.signal,
     });
-  } finally {
-    clearTimeout(timer);
+    // fetch 只等到响应头；超时生命周期必须跟到 body 读完。消费方在 finally 里调用。
+    res.dshCleanup = cleanup;
+    res.dshTimeoutMs = timeoutMs;
+    // P0：超时/客户端断开时不能只关掉自己的响应，必须中止到 llama-server 的上游请求，
+    // 否则唯一的 parallel slot 会一直占着，后续请求全部排队。
+    res.dshAbort = () => {
+      try { ctrl.abort(new Error('DSH_UPSTREAM_ABORT')); } catch { /* ignore */ }
+      try { res.body?.cancel?.(); } catch { /* ignore */ }
+    };
+    return res;
+  } catch (e) {
+    cleanup();
+    throw e;
   }
+}
+
+function cleanupUpstream(upstream) {
+  try { upstream?.dshCleanup?.() } catch { /* ignore */ }
 }
 
 function approxTokens(text) {
@@ -811,6 +1584,10 @@ async function pipeUpstream(upstream, res, meta = {}) {
         completionTokens: 0,
       });
     }
+    cleanupUpstream(upstream);
+    if (meta.payload && !lastRequest.replayId) {
+      try { saveReplay(meta.payload, { force: true, status: 'error', errorCode: classified.error.code }); } catch { /* ignore */ }
+    }
     return json(res, classified.http, { error: classified.error });
   }
   const headers = {
@@ -822,6 +1599,45 @@ async function pipeUpstream(upstream, res, meta = {}) {
   const len = upstream.headers.get('content-length');
   if (len && !isSse) headers['content-length'] = len;
   res.writeHead(upstream.status, headers);
+  // 客户端提前关掉连接时同样要中止上游，避免幽灵生成占住 slot。
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      try { upstream.dshAbort?.(); } catch { /* ignore */ }
+    }
+  };
+  res.once('close', onResClose);
+
+  // SSE 已经发出 200 后，直接 destroy 会让 Harness 一直停在“深度索求中”。
+  // 在硬超时前 5 秒主动发一条终止 chunk + [DONE]，让它把这一轮收尾。
+  let streamTimedOut = false;
+  let deadlineTimer = null;
+  const timeoutMs = Number(upstream.dshTimeoutMs) || 0;
+  if (isSse && timeoutMs > 0) {
+    deadlineTimer = setTimeout(() => {
+      if (res.destroyed || res.writableEnded) return;
+      streamTimedOut = true;
+      failWriteStatus('timeout');
+      // 先掐上游，再给客户端发终止 chunk；顺序反了会让 llama-server 继续生成完整回复。
+      try { upstream.dshAbort?.(); } catch { /* ignore */ }
+      try {
+        const chunk = {
+          id: 'chatcmpl-local-timeout',
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'local-llm',
+          choices: [{
+            index: 0,
+            delta: { content: '\n\n[本地模型生成超时，已中止。请把文件拆小或缩短输出后重试。]' },
+            finish_reason: 'stop',
+          }],
+        };
+        res.write('data: ' + JSON.stringify(chunk) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } catch { /* ignore */ }
+    }, Math.max(1000, timeoutMs - 5000));
+    if (typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+  }
 
   // SSE 旁路：逐行解析 data:，同时完成“首个内容 token 打点 + usage/字符统计”。
   // 不再 clone 后 await text()，长回复不会再复制整条响应进内存。
@@ -829,7 +1645,11 @@ async function pipeUpstream(upstream, res, meta = {}) {
   const consumeLine = (line) => {
     if (!line.startsWith('data:')) return;
     const raw = line.slice(5).trim();
-    if (!raw || raw === '[DONE]') return;
+    if (!raw) return;
+    if (raw === '[DONE]') {
+      if (meta.writeMonitor) finishWriteStatus();
+      return;
+    }
     try {
       const data = JSON.parse(raw);
       if (data.usage) tapState.usage = data.usage;
@@ -838,6 +1658,11 @@ async function pipeUpstream(upstream, res, meta = {}) {
       const reasoning = String(delta.reasoning_content || '');
       if (content) tapState.contentChars += content.length;
       if (reasoning) tapState.contentChars += reasoning.length;
+      if (meta.writeMonitor) {
+        const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+        for (const tc of calls) feedWriteToolCall(tc);
+        if (data.choices?.[0]?.finish_reason) finishWriteStatus();
+      }
       if ((content || reasoning) && meta.metricId && !tapState.firstToken) {
         tapState.firstToken = true;
         metrics.markFirstToken(meta.metricId);
@@ -848,7 +1673,7 @@ async function pipeUpstream(upstream, res, meta = {}) {
   };
   const tap = new Transform({
     transform(chunk, _enc, cb) {
-      if (!meta.metricId) return cb(null, chunk);
+      if (!meta.metricId && !meta.writeMonitor) return cb(null, chunk);
       tapState.buffer += chunk.toString('utf8');
       const lines = tapState.buffer.split(/\r?\n/);
       tapState.buffer = lines.pop() || '';
@@ -856,7 +1681,7 @@ async function pipeUpstream(upstream, res, meta = {}) {
       cb(null, chunk);
     },
     flush(cb) {
-      if (meta.metricId && tapState.buffer) consumeLine(tapState.buffer);
+      if ((meta.metricId || meta.writeMonitor) && tapState.buffer) consumeLine(tapState.buffer);
       cb();
     },
   });
@@ -869,21 +1694,39 @@ async function pipeUpstream(upstream, res, meta = {}) {
       if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res);
       else res.end();
     }
+    if (meta.writeMonitor) finishWriteStatus();
     if (meta.metricId) {
       const recorded = usageRecord(tapState.usage, '');
-      metrics.finishRequest(meta.metricId, {
-        status: 'ok',
-        promptTokens: recorded.promptTokens,
-        completionTokens: recorded.completionTokens || Math.ceil(tapState.contentChars / 2.6),
-        cachedTokens: recorded.cachedTokens,
-      });
+      metrics.finishRequest(meta.metricId, streamTimedOut
+        ? { status: 'error', errorCode: 'ENGINE_TIMEOUT' }
+        : {
+          status: 'ok',
+          promptTokens: recorded.promptTokens,
+          completionTokens: recorded.completionTokens || Math.ceil(tapState.contentChars / 2.6),
+          cachedTokens: recorded.cachedTokens,
+        });
     }
   } catch (e) {
+    if (streamTimedOut) {
+      if (meta.metricId) metrics.finishRequest(meta.metricId, { status: 'error', errorCode: 'ENGINE_TIMEOUT' });
+      return;
+    }
+    if (meta.writeMonitor) failWriteStatus('error');
     const classified = classifyUpstream(e);
+    // 失败请求全量留档（成功请求才采样）；已采样过的不重复写。
+    if (meta.payload && !lastRequest.replayId) {
+      try { saveReplay(meta.payload, { force: true, status: 'error', errorCode: classified.error.code }); } catch { /* ignore */ }
+    }
     if (meta.metricId) {
       metrics.finishRequest(meta.metricId, { status: 'error', errorCode: classified.error.code });
     }
     throw e;
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    // P1：提前 return / 客户端断开 / 上游报错时也要把“正在编写”收尾，否则卡片会永久挂住。
+    if (meta.writeMonitor) failWriteStatus(streamTimedOut ? 'timeout' : 'error');
+    res.off?.('close', onResClose);
+    cleanupUpstream(upstream);
   }
 }
 
@@ -912,7 +1755,15 @@ function validateStructured(content, schema, jsonMode) {
     const value = jsonFromText(content);
     if (schema) {
       const checked = validateJsonSchema(value, schema);
-      return { ok: checked.ok, supported: checked.supported !== false, value, errors: checked.errors || [] };
+      if (checked.supported === false) {
+        return {
+          ok: false,
+          supported: false,
+          value,
+          errors: [...(checked.errors || []), 'schema 使用了未实现的 JSON Schema 关键字，已拒绝静默通过'],
+        };
+      }
+      return { ok: checked.ok, supported: true, value, errors: checked.errors || [] };
     }
     return { ok: true, value };
   } catch (e) {
@@ -923,7 +1774,7 @@ function validateStructured(content, schema, jsonMode) {
 function mergeToolDelta(calls, deltaCalls) {
   for (const tc of deltaCalls || []) {
     const idx = Number.isInteger(tc.index) ? tc.index : 0;
-    const cur = calls.get(idx) || { id: tc.id || 'call_local_' + idx, type: 'function', function: { name: '', arguments: '' } };
+    const cur = calls.get(idx) || { id: tc.id || newToolCallId(idx), type: 'function', function: { name: '', arguments: '' } };
     if (tc.id) cur.id = tc.id;
     if (tc.type) cur.type = tc.type;
     if (tc.function?.name) cur.function.name = String(tc.function.name);
@@ -1010,7 +1861,7 @@ function sendCompletion(res, spec, stream) {
   if (!spec.reasoning && !spec.content && !toolCalls.length) emit({ role: 'assistant', content: '' }, null);
   for (let i = 0; i < toolCalls.length; i += 1) {
     const tc = toolCalls[i];
-    emit({ tool_calls: [{ index: i, id: tc.id || 'call_local_' + i, type: 'function', function: { name: tc.function?.name || '', arguments: tc.function?.arguments || '{}' } }] }, null);
+    emit({ tool_calls: [{ index: i, id: tc.id || newToolCallId(i), type: 'function', function: { name: tc.function?.name || '', arguments: tc.function?.arguments || '{}' } }] }, null);
   }
   emit({}, finish, spec.usage);
   res.write('data: [DONE]\n\n');
@@ -1027,10 +1878,21 @@ function correctionPayload(payload, errors) {
 }
 
 async function finishBufferedCompletion(cfg, st, payload, upstream, res, opts = {}) {
+  try {
+    return await finishBufferedCompletionInner(cfg, st, payload, upstream, res, opts);
+  } finally {
+    cleanupUpstream(upstream);
+  }
+}
+
+async function finishBufferedCompletionInner(cfg, st, payload, upstream, res, opts = {}) {
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => '');
     const classified = classifyUpstream(text || `HTTP ${upstream.status}`, { status: upstream.status });
     if (opts.metricId) metrics.finishRequest(opts.metricId, { status: 'error', errorCode: classified.error.code });
+    if (!lastRequest.replayId) {
+      try { saveReplay(payload, { force: true, status: 'error', errorCode: classified.error.code }); } catch { /* ignore */ }
+    }
     return json(res, classified.http, { error: classified.error });
   }
   const raw = await upstream.text();
@@ -1042,7 +1904,9 @@ async function finishBufferedCompletion(cfg, st, payload, upstream, res, opts = 
     return json(res, classified.http, { error: classified.error });
   }
   let check = validateStructured(parsed.content, opts.schema, opts.jsonMode);
-  if (!check.ok && opts.retry && opts.retry !== false) {
+  // P1：真正未实现的 schema 关键字只透传并打标，不再把用户请求整条 502 掉。
+  let schemaUnsupported = check.supported === false;
+  if (!check.ok && !schemaUnsupported && opts.retry && opts.retry !== false) {
     const retryUp = await requestUpstream(cfg, st, correctionPayload(payload, check.errors));
     if (retryUp.ok) {
       try {
@@ -1055,13 +1919,20 @@ async function finishBufferedCompletion(cfg, st, payload, upstream, res, opts = 
           },
         };
         check = validateStructured(parsed.content, opts.schema, opts.jsonMode);
-      } catch { /* 保留第一次错误 */ }
+        schemaUnsupported = check.supported === false;
+      } catch { /* 保留第一次错误 */ } finally { cleanupUpstream(retryUp); }
+    } else {
+      cleanupUpstream(retryUp);
     }
   }
-  if (!check.ok) {
+  if (!check.ok && !schemaUnsupported) {
     const classified = localError('SCHEMA_MISMATCH', '结构化输出连续两次不符合 schema：' + (check.errors || []).slice(0, 2).join('；'));
     if (opts.metricId) metrics.finishRequest(opts.metricId, { status: 'error', errorCode: classified.error.code });
     return json(res, classified.http, { error: classified.error });
+  }
+  if (schemaUnsupported) {
+    parsed.schemaUnsupported = true;
+    try { res.setHeader('x-dsh-schema-unsupported', '1'); } catch { /* ignore */ }
   }
   if (opts.bridge) {
     let calls = parsed.toolCalls;
@@ -1622,8 +2493,43 @@ async function codeCompletion(req, res, cfg, body, st, hit, prompt, metricId = n
   });
 }
 
+function augmentContext(cfg, body) {
+  const meta = { ragHits: 0, repoFiles: 0 };
+  try {
+    if (Array.isArray(body?.messages) && cfg.rag?.autoInject !== false && cfg.rag?.dir) {
+      const lastUser = body.messages.slice().reverse().find((m) => m && m.role === 'user');
+      const query = contentText(lastUser?.content).slice(0, 800);
+      if (query && !query.startsWith('[RAG]')) {
+        const rag = ragPrompt(query, cfg.rag.k || 4, cfg.rag.maxChars || 2400);
+        if (rag.text) {
+          const firstSystem = body.messages.findIndex((m) => m && m.role === 'system');
+          if (firstSystem >= 0) body.messages[firstSystem] = { ...body.messages[firstSystem], content: contentText(body.messages[firstSystem].content) + '\n\n' + rag.text };
+          else body.messages.unshift({ role: 'system', content: rag.text });
+          meta.ragHits = rag.hits.length;
+        }
+      }
+    }
+    if (cfg.repomap?.enabled && cfg.repomap?.dir) {
+      const lastUser = body.messages.slice().reverse().find((m) => m && m.role === 'user');
+      const text = contentText(lastUser?.content);
+      if (isCodeRequest(text || '')) {
+        const repo = repoMapPrompt(cfg.repomap.dir, cfg.repomap.maxChars || 1800);
+        if (repo.text) {
+          body.messages.unshift({ role: 'system', content: repo.text });
+          meta.repoFiles = repo.map.files;
+        }
+      }
+    }
+  } catch { /* 检索失败不影响主请求 */ }
+  // P2：这些是插件内部统计字段，绝不能留在 body 里随请求发给 llama-server。
+  delete body._dshRagHits;
+  delete body._dshRepoMap;
+  return meta;
+}
+
 async function proxyChat(req, res, cfg) {
   const body = await readBody(req);
+  const contextMeta = augmentContext(cfg, body);
   const wanted = body.model || body.model_id || '';
   const media = findMediaModel(cfg, wanted);
   if (media) return mediaCompletion(req, res, cfg, body, media);
@@ -1636,7 +2542,8 @@ async function proxyChat(req, res, cfg) {
   }
   let payload = null;
   let activeSt = null;
-  const capabilities = hit.capabilities || capabilitiesFor({}, {}, hit);
+  const baseCapabilities = hit.capabilities || capabilitiesFor({}, {}, hit);
+  let capabilities = baseCapabilities;
   const metricId = metrics.startRequest({
     model: hit.modelId,
     route: capabilities.tier || 'direct',
@@ -1651,9 +2558,77 @@ async function proxyChat(req, res, cfg) {
       return json(res, 503, { error: localError('ENGINE_UNAVAILABLE', '本地模型启动失败：' + (st?.error || '未知错误')).error });
     }
     activeSt = st;
-    const prepared = preparePayload(body, cfg, { ...st, capabilities });
+    // GGUF 声明的能力不等于当前 llama-server 的能力：以 /props 的
+    // supports_tools 和真实 n_ctx 覆盖，否则 R1 会继续被原生工具支路接住。
+    capabilities = effectiveCapabilities(baseCapabilities, st);
+    // D2：带 tools 或超长输入时先问一次运行时真实 token；失败由 resolveTokenCount 内部回退估算。
+    // 明确会触发精简的超长请求跳过预探测：原消息马上会被裁掉，白渲染一次模板没有意义，
+    // 精简后的真实输入由下面的 applyPreciseTokens 复核。
+    const preEstimate = estimateTokens({ messages: body.messages || [], tools: body.tools || [] });
+    const preCtx = Math.max(512, Number(st.ctx) || 8192);
+    const preRatio = Math.max(0.3, Math.min(0.95, Number(cfg.gateway.leanPromptRatio) || 0.65));
+    const probeRatio = Math.max(0.2, Math.min(0.9, Number(cfg.gateway.tokenProbeRatio) || 0.5));
+    const mustCompact = cfg.gateway.autoCompact !== false && preEstimate > Math.floor(preCtx * 0.8);
+    const willCompact = mustCompact
+      || (cfg.gateway.leanPrompt !== false && preEstimate > Math.floor(preCtx * preRatio));
+    // 大众档常见请求（31 工具、8K 左右 prompt、64K 窗口）离上限还很远；
+    // 这时每轮再发一次 input_tokens 只是白白多一轮模板渲染（实测 45–60ms）。
+    const needsProbe = !willCompact && shouldProbeForContext({ ctx: preCtx, estimate: preEstimate, ratio: probeRatio, modelId: st.modelId || hit.modelId });
+    const tokenProbe = !needsProbe ? null : await resolveTokenCount({
+      port: st.port,
+      apiKey: cfg.apiKey,
+      modelId: st.modelId || hit.modelId,
+      messages: Array.isArray(body.messages) ? body.messages : [],
+      tools: Array.isArray(body.tools) ? body.tools : [],
+      timeoutMs: cfg.gateway?.tokenProbeTimeoutMs,
+    }).catch(() => null);
+    const prepared = preparePayload(body, cfg, { ...st, capabilities, tokenProbe });
+    // BUG-12：硬压后仍然超窗，直接返回 413，不再把必然溢出的请求发给 llama-server。
+    if (prepared.stats.hardClampStillOver && cfg.gateway?.allowOverflowSend !== true) {
+      metrics.finishRequest(metricId, { status: 'error', errorCode: 'CTX_OVERFLOW' });
+      return json(res, 413, {
+        error: localError('CTX_OVERFLOW', `输入约 ${prepared.stats.estimatedTokens || '?'} token，硬压后仍超过 ${prepared.stats.ctx || '?'} 窗口；请新建会话、降低上下文或换更大模型。`).error,
+      });
+    }
+    // 精简/剥离工具后输入已经变了，按真正发出去的 messages 复核一次；命中 30 秒缓存时不发请求。
+    await applyPreciseTokens(prepared, {
+      port: st.port,
+      apiKey: cfg.apiKey,
+      modelId: st.modelId || hit.modelId,
+      cfg,
+    }).catch(() => {});
     logRequestStats(prepared.stats);
+    lastCompaction = prepared.stats.compacted || null;
+    // D5：预算面板的数据源。estimatedTokens 是最终发出前的值（含精确计数复核），
+    // maxTokens 是本次真正给 llama-server 的输出上限；两者都直接抄，不再重算。
+    lastRequest = {
+      at: prepared.stats.at,
+      modelId: hit.modelId,
+      modelName: st.modelName || hit.modelId,
+      estimatedTokens: Number(prepared.stats.estimatedTokens) || 0,
+      maxTokens: Number(prepared.stats.maxTokens) || 0,
+      ctx: Number(prepared.stats.ctx) || Number(st.ctx) || 0,
+      tokenSource: prepared.stats.tokenSource || 'estimate',
+      toolBridgeTools: Number(prepared.stats.toolBridgeTools) || 0,
+      toolBridgeTotal: Number(prepared.stats.toolBridgeTotal) || 0,
+      toolBridgeDropped: Number(prepared.stats.toolBridgeDropped) || 0,
+    };
     payload = prepared.payload;
+    if (body.stream) resetWriteStatus({
+      requestId: metricId,
+      model: hit.modelId,
+      maxTokens: payload.max_tokens,
+    });
+    if (cfg.lab?.replay !== false) {
+      const replayId = saveReplay(payload, {
+        modelId: hit.modelId,
+        estimatedTokens: prepared.stats.estimatedTokens,
+        ctx: prepared.stats.ctx,
+        lean: prepared.stats.lean,
+        toolBridge: prepared.stats.toolBridge,
+      });
+      if (replayId) lastRequest.replayId = replayId;
+    }
     const structuredSchema = responseSchema(body.response_format);
     const structuredJsonMode = Boolean(body.response_format) && ['json_object', 'json_schema'].includes(String(body.response_format.type || ''));
     const bridgeActive = prepared.stats.toolBridge === true;
@@ -1691,6 +2666,23 @@ async function proxyChat(req, res, cfg) {
       else delete copy.chat_template_kwargs;
       upstream = await requestUpstream(cfg, st, copy);
     }
+    // 部分 llama.cpp 版本/模板不接受 tool_choice / parallel_tool_calls；
+    // 去掉这两个可选字段重试一次，工具定义本身保留，不降级成纯文本。
+    if (upstream.status === 400 && ('tool_choice' in payload || 'parallel_tool_calls' in payload)) {
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      const copy = { ...payload };
+      delete copy.tool_choice;
+      delete copy.parallel_tool_calls;
+      upstream = await requestUpstream(cfg, st, copy);
+    }
+    // N4 降级阶梯：400/413 且还有多轮历史时，按 60% 再硬压一次；只降历史，不动工具与 system。
+    if ([400, 413].includes(upstream.status) && Array.isArray(payload.messages) && payload.messages.length > 4 && cfg.lab?.degradation !== 'off') {
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      const text = JSON.stringify(payload.messages);
+      const maxChars = Math.floor(text.length * 0.6);
+      const copy = { ...payload, messages: hardClampMessages(payload.messages, maxChars, '[网关按降级阶梯压缩了较早历史]') };
+      upstream = await requestUpstream(cfg, st, copy);
+    }
     // llama-server 在刚启动、正在换模型或显存抖动时会短暂回 502/503/504。
     // 先在同一实例上退避重试两次；仍失败才重建，避免一次抖动就付 8–10 秒的模型重载代价。
     if ([502, 503, 504].includes(upstream.status)) {
@@ -1714,7 +2706,14 @@ async function proxyChat(req, res, cfg) {
         retry: Boolean(cfg.gateway.structuredRetry) && (structuredJsonMode || Boolean(structuredSchema)),
       });
     }
-    await pipeUpstream(upstream, res, { metricId });
+    await pipeUpstream(upstream, res, {
+      metricId,
+      requestId: metricId,
+      model: hit.modelId,
+      maxTokens: payload && payload.max_tokens,
+      writeMonitor: true,
+      payload,
+    });
   } catch (e) {
     // 停止服务/切模型后的第一个请求偶尔会碰到还在退出的旧端口：先同实例退避重试，再考虑重启。
     if (!res.headersSent && payload && /fetch failed|ECONN|socket|connect|aborted|terminated/i.test(String(e.message || ''))) {
@@ -1722,25 +2721,40 @@ async function proxyChat(req, res, cfg) {
         if (activeSt && activeSt.status === 'running' && activeSt.port) {
           const upstream2 = await retryOnSameServer(cfg, activeSt, payload, 2);
           if (upstream2 && ![502, 503, 504].includes(upstream2.status)) {
-            await pipeUpstream(upstream2, res, { metricId });
+            await pipeUpstream(upstream2, res, {
+              metricId,
+              requestId: metricId,
+              model: hit.modelId,
+              maxTokens: payload && payload.max_tokens,
+              writeMonitor: true,
+            });
             return;
           }
         }
         await stopServer();
         const st2 = await ensureModel(cfg, hit);
         const upstream3 = await requestUpstream(cfg, st2, payload);
-        await pipeUpstream(upstream3, res, { metricId });
+        await pipeUpstream(upstream3, res, {
+          metricId,
+          requestId: metricId,
+          model: hit.modelId,
+          maxTokens: payload && payload.max_tokens,
+          writeMonitor: true,
+        });
         return;
       } catch (retryError) {
         const classified = classifyUpstream(retryError);
         metrics.finishRequest(metricId, { status: 'error', errorCode: classified.error.code });
         if (!res.headersSent) json(res, classified.http, { error: classified.error });
+        else { try { res.destroy(); } catch { /* ignore */ } }
         return;
       }
     }
     const classified = classifyUpstream(e);
     metrics.finishRequest(metricId, { status: 'error', errorCode: classified.error.code });
     if (!res.headersSent) json(res, classified.http, { error: classified.error });
+    // 流已开始后超时/中断：必须主动断开，不能让 Harness 一直等一个永远不结束的响应。
+    else { try { res.destroy(); } catch { /* ignore */ } }
   }
 }
 
@@ -1774,6 +2788,10 @@ async function handle(req, res) {
       ...metrics.metricsSnapshot(),
     });
   }
+  if (req.method === 'GET' && pathname === '/write-status') {
+    res.setHeader('cache-control', 'no-store');
+    return json(res, 200, { ok: true, ...writeStatusSnapshot() });
+  }
   if (req.method === 'GET' && pathname === '/metrics') {
     const text = await prometheusText();
     res.writeHead(200, {
@@ -1805,17 +2823,29 @@ async function handle(req, res) {
   if (req.method === 'GET' && pathname === '/v1/models') {
     const records = modelRecords(cfg);
     const media = mediaModelRecords(cfg);
+    const live = serverStatus();
+    const capsFor = (r) => {
+      const same = live.status === 'running' && (
+        (live.modelId && r.modelId && live.modelId === r.modelId)
+        || (live.modelPath && r.firstGguf && live.modelPath.toLowerCase() === String(r.firstGguf).toLowerCase())
+      );
+      return same ? effectiveCapabilities(r.capabilities, live) : r.capabilities;
+    };
     return json(res, 200, {
       object: 'list',
       data: [
-        ...records.map((r) => ({
-          id: r.modelId,
-          object: 'model',
-          created: Math.floor(Date.now() / 1000),
-          owned_by: 'local-llm',
-          name: `${r.familyName} ${r.label}`.trim(),
-          capabilities: r.capabilities,
-        })),
+        ...records.map((r) => {
+          const caps = capsFor(r);
+          return {
+            id: r.modelId,
+            object: 'model',
+            created: Math.floor(Date.now() / 1000),
+            owned_by: 'local-llm',
+            name: `${r.familyName} ${r.label}`.trim(),
+            context_length: Number(caps?.contextLength) || 0,
+            capabilities: caps,
+          };
+        }),
         ...media.map((m) => ({
           id: m.id,
           object: 'model',
@@ -1832,11 +2862,14 @@ async function handle(req, res) {
     if (media) return json(res, 200, { id: media.id, object: 'model', owned_by: 'local-llm', name: media.name });
     const { hit } = findModel(cfg, id);
     if (!hit) return json(res, 404, { error: { message: 'model not found', type: 'invalid_request_error' } });
-    return json(res, 200, { id: hit.modelId, object: 'model', owned_by: 'local-llm', name: `${hit.familyName} ${hit.label}`.trim(), capabilities: hit.capabilities });
+    const live = serverStatus();
+    const same = live.status === 'running' && (live.modelId === hit.modelId || (live.modelPath && hit.firstGguf && live.modelPath.toLowerCase() === String(hit.firstGguf).toLowerCase()));
+    const caps = same ? effectiveCapabilities(hit.capabilities, live) : hit.capabilities;
+    return json(res, 200, { id: hit.modelId, object: 'model', owned_by: 'local-llm', name: `${hit.familyName} ${hit.label}`.trim(), context_length: Number(caps?.contextLength) || 0, capabilities: caps });
   }
   if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/chat/completions')) {
     if (maintenance) await maintenance;
-    const slot = await acquireQueueSlot(cfg);
+    const slot = await acquireQueueSlot(cfg, String(req.headers['x-dsh-session'] || req.headers['x-session-id'] || req.headers['x-conversation-id'] || '').slice(0, 80));
     if (!slot) {
       return json(res, 503, { error: localError('GATEWAY_BUSY', '本地模型排队超时，请稍后再试。').error });
     }
@@ -1938,6 +2971,10 @@ export function gatewayStatus() {
     maxConcurrent: maxConcurrent(cfg),
     queue: gatewayQueueInfo(),
     metrics: metrics.metricsSnapshot(),
+    // D4：最近一次请求的 system/history/tool 三段占用，供面板画占用条。
+    lastCompaction,
+    // D5：最近一次请求的输入 token / 输出预算 / 实际上下文，供「上下文预算」区使用。
+    lastRequest,
   };
 }
 

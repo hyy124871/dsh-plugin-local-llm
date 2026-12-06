@@ -41,9 +41,21 @@ function readJson(file, fallback = null) {
 
 function writeJson(file, value) {
   ensureDir(path.dirname(file));
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+  const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(16).slice(2, 8);
+  const text = JSON.stringify(value, null, 2);
+  try {
+    fs.writeFileSync(tmp, text, 'utf8');
+    const fd = fs.openSync(tmp, 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+    try {
+      const dfd = fs.openSync(path.dirname(file), 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch { /* Windows 目录 fsync 可能不支持 */ }
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 function versionParts(v) {
@@ -158,6 +170,24 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
 }
 
+function canonicalManifest(m) {
+  return ['dsh-plugin-local-llm', String(m.version || ''), String(m.sha256 || '').toLowerCase(), String(m.zipUrl || '')].join('\n');
+}
+
+/** N21：可选 Ed25519 清单签名；配置了公钥就必须验签，未配置时保持旧版 sha256 校验。 */
+export function verifyManifestSignature(manifest, publicKey) {
+  const key = String(publicKey || process.env.DSH_UPDATE_PUBKEY || '').trim();
+  const sig = String(manifest?.signature || '').trim();
+  if (!key) return { required: false, ok: true };
+  if (!sig) return { required: true, ok: false, error: '更新清单缺少 signature' };
+  try {
+    const ok = crypto.verify(null, Buffer.from(canonicalManifest(manifest)), key, Buffer.from(sig, 'base64'));
+    return { required: true, ok, error: ok ? '' : '清单签名不匹配' };
+  } catch (e) {
+    return { required: true, ok: false, error: '签名校验异常：' + e.message };
+  }
+}
+
 function currentUpdateUrl() {
   const cfg = loadConfig();
   return String(cfg.pluginUpdate?.url || '').trim();
@@ -224,6 +254,9 @@ export async function checkPluginUpdate(currentVersion, { force = false } = {}) 
     const zipEncoding = manifest.zipEncoding === 'base64' ? 'base64' : 'binary';
     const expected = String(manifest.sha256 || '').trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error('更新清单缺少合法 sha256');
+    const cfg = loadConfig();
+    const sigCheck = verifyManifestSignature(manifest, cfg.selfUpdate?.publicKey);
+    if (!sigCheck.ok) throw new Error(sigCheck.error);
     writeJson(CACHE_FILE, {
       version,
       zipUrl,

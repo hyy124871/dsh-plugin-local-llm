@@ -79,17 +79,20 @@ export function classifyUpstream(error, context = {}) {
   const text = textOf(error);
   const status = Number(context.status) || 0;
   if (status === 404) return localError('MODEL_NOT_FOUND', text, { upstreamStatus: status });
-  if (status === 400 && /context|n_ctx|too many tokens|exceed|window|overflow/i.test(text)) {
+  const OVERFLOW = /n_ctx|too many tokens|exceed(?:ed|s|ing)?[^.\n]*(?:context|n_ctx|token)|context[^.\n]*(?:size|window|length)[^.\n]*(?:exceed|overflow|too (?:large|long))|kv cache.*(?:full|overflow)/i;
+  if (status === 400 && OVERFLOW.test(text)) {
     return localError('CTX_OVERFLOW', '上下文超出本地模型窗口：' + text.slice(0, 180), { upstreamStatus: status });
   }
   if (/out of memory|oom|failed to allocate|cuda error|vram|显存不足|内存不足/i.test(text)) {
     return localError('LOCAL_OOM', '本地显存/内存不足：' + text.slice(0, 180), { upstreamStatus: status || undefined });
   }
-  if (/context|n_ctx|too many tokens|exceed|window|overflow/i.test(text)) {
-    return localError('CTX_OVERFLOW', '上下文超出本地模型窗口：' + text.slice(0, 180), { upstreamStatus: status || undefined });
-  }
-  if (/timeout|timed out|abort|aborted|ECONNRESET|socket hang up/i.test(text)) {
+  // 超时判定必须先于泛化的 context/overflow：很多超时文本里也带 "context"，
+  // 先判 context 会把 504 误报成 CTX_OVERFLOW。
+  if (status === 504 || /timeout|timed out|abort|aborted|ECONNRESET|socket hang up|ENGINE_TIMEOUT/i.test(text)) {
     return localError('ENGINE_TIMEOUT', '本地推理超时或连接中断：' + text.slice(0, 180), { upstreamStatus: status || undefined });
+  }
+  if (OVERFLOW.test(text)) {
+    return localError('CTX_OVERFLOW', '上下文超出本地模型窗口：' + text.slice(0, 180), { upstreamStatus: status || undefined });
   }
   if (/tool.*parse|function.*parse|invalid tool|tool_call/i.test(text)) {
     return localError('TOOL_PARSE_FAIL', '本地模型工具调用解析失败：' + text.slice(0, 180), { upstreamStatus: status || undefined });

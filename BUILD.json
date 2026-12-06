@@ -1,0 +1,1282 @@
+{
+  "name": "dsh-plugin-local-llm",
+  "version": "1.0.5",
+  "displayName": "本地模型 · 1.0.5",
+  "builtAt": "2026-12-06T03:26:25.312Z",
+  "commit": "968b6be6d2be326c8ce7bc72b457a99f91d8362f-local",
+  "withRuntime": true,
+  "entry": "src/index.mjs",
+  "srcFiles": 39,
+  "runtimeFiles": 157,
+  "totalFiles": 253,
+  "node": "v22.23.2",
+  "platform": "win32",
+  "arch": "x64",
+  "files": [
+    {
+      "path": "assets/icon.svg",
+      "bytes": 878,
+      "sha256": "bb92033dbbf1da04a511f2751045a855152dbd173ae701cb71ab148879658e21"
+    },
+    {
+      "path": "assets/runtime/diskinfer/win-x64/disktui.exe",
+      "bytes": 5826560,
+      "sha256": "ccda07445e1bfacc5156b1e714858261154d23d2a986bbb3bbd1aa7dacb48e6b"
+    },
+    {
+      "path": "assets/runtime/diskinfer/win-x64/LICENSE.txt",
+      "bytes": 1078,
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+    },
+    {
+      "path": "assets/runtime/diskinfer/win-x64/VERSION.txt",
+      "bytes": 111,
+      "sha256": "723a52e8c974d38e753c1fa4c28904f997ce122b78ec9352c965d0aa5e673ca4"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-base.dll",
+      "bytes": 742912,
+      "sha256": "65f406c269a4f64d15e2e0ec24d25ec0a66bc5ba7b53b89eaf12de35014c8638"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-alderlake.dll",
+      "bytes": 992768,
+      "sha256": "b010af75cf82bfd330f88baf35b892362d98a97c334da43d0356076475b960e9"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-cannonlake.dll",
+      "bytes": 1038336,
+      "sha256": "7bb97acb9b0538c32c65af2024f31991b00cd82fd4853a929d835030a8c1bbf1"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-cascadelake.dll",
+      "bytes": 1039872,
+      "sha256": "7aa106f3e2eda56a9092a9942a774b25600aaff2237531357ee6e5979686714b"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-haswell.dll",
+      "bytes": 994304,
+      "sha256": "f91ee0302887e195372d58c52db560df44e21f6f149525bcd4633cad6e0279e8"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-icelake.dll",
+      "bytes": 1039872,
+      "sha256": "9e55af990ee729a1b892bd20558400c7237f1c42be236d1428ff6fc9cccc29e8"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-sandybridge.dll",
+      "bytes": 1014784,
+      "sha256": "3318b454a0b1a529145884557b485b08c5bc5af7bc4490af3355a45504d66f1c"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-skylakex.dll",
+      "bytes": 1038336,
+      "sha256": "6c44c50621b7c18d84a2f2838d1339b7b42b017b42cd34d72207abe1636b814f"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-sse42.dll",
+      "bytes": 852992,
+      "sha256": "90266bc1b16cb87b3ad6c4d0ab0a09b4ed1703e7bbb797068db9b61ed866da4d"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-cpu-x64.dll",
+      "bytes": 854016,
+      "sha256": "536a26443ec6021609cb903fc2b07eb81bc7290c8d11e55d2c3a01ee33ba0c91"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml-vulkan.dll",
+      "bytes": 40650240,
+      "sha256": "53c3926b396cfc48dce7e4f3758b54cf82a4017d00f739ea30cfafb92a0f6161"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml.dll",
+      "bytes": 58368,
+      "sha256": "2c0a81c8e7025b52cbe3e73289bb199dcc49d2c65a101b0453b58eeddca98c0d"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/ggml.txt",
+      "bytes": 1099,
+      "sha256": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/libsharpyuv.dll",
+      "bytes": 24576,
+      "sha256": "0333da07a07bc6ec05ee98b775e0801a608a427d1c9a0e8d9c62d7cc7fb519fd"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/libwebp.dll",
+      "bytes": 373248,
+      "sha256": "fe9509fa3480bc7962ea212499ddeb30923a057b099f2bad4754dc3c66e90357"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/libwebpmux.dll",
+      "bytes": 41984,
+      "sha256": "760dc6b87d4082c4e94b70dc33aca4b04bff1d8a0e20cd4c4db9557216c69089"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/sd-cli.exe",
+      "bytes": 772096,
+      "sha256": "c22c06c6280f9dd77c7b29eb19030306b6f0ba4f1c6a138724ffac8fdfe27a32"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/sd-server.exe",
+      "bytes": 1672192,
+      "sha256": "2ff34aa49664d8fd4177b3210b09a3e6cbd4e00e106c3d11dd8db4f0b9a4894e"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/stable-diffusion.cpp.txt",
+      "bytes": 1082,
+      "sha256": "4e76049398df734a97db46f3bd4b5cbc460cb5f6bfaf737cdc3d6fbb8ab3de27"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/stable-diffusion.dll",
+      "bytes": 36973056,
+      "sha256": "475b9a7d8d6e1b004fdade29491f348139e44c94e182c3a9ebc2f607babc39e1"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/start-server.bat",
+      "bytes": 1127,
+      "sha256": "5b30356ccffc41b74843a5136b545db8591eef1672e6b997b7e25399b6e45510"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/start-server.sh",
+      "bytes": 1381,
+      "sha256": "3d409c246e2002a8028cac6ca8b67b87a6eab1a1ddcb93f5ebf62c0c92c6991f"
+    },
+    {
+      "path": "assets/runtime/media/sd-legacy/webm.dll",
+      "bytes": 328192,
+      "sha256": "06fca2ac6d6c3e8c95161d4d19367eebc21d1feb93e5a5bae93e2efc58640a78"
+    },
+    {
+      "path": "assets/runtime/media/sd/boringssl.txt",
+      "bytes": 13353,
+      "sha256": "86f839d5fd287d9b155ef222ba39ccda32e5515b4573a9a1f35b5db03ff7e0a3"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-base.dll",
+      "bytes": 743936,
+      "sha256": "bf9204dd881912cfdf6b31d1a67da5e3ef60a470ce906a0dc206a4045b9dbd76"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-alderlake.dll",
+      "bytes": 992768,
+      "sha256": "e649c396239f5efc72e35ff86a61d22069772d1a516f1b34d96d29d509f36d14"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-cannonlake.dll",
+      "bytes": 1038336,
+      "sha256": "ef9e73f34e757384dc1d05eef50268107b1fa5f634e7740e3b33c091dbaf9aea"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-cascadelake.dll",
+      "bytes": 1039872,
+      "sha256": "78c552093730506354ac26a44127ad3d5256fd1ad1e6c60686637f31f0a6b022"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-haswell.dll",
+      "bytes": 994304,
+      "sha256": "afaf87aa132028b74a6a8256a7c0b99dbdf28b8a7f37c1614816b4856813b8e6"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-icelake.dll",
+      "bytes": 1039872,
+      "sha256": "b0e0a69ec98f64202afb29f8497dafcc1b76f33ee7a51e7aed7e949bb982868a"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-sandybridge.dll",
+      "bytes": 1014784,
+      "sha256": "dba0697f795209977bf0c36d7744bffe41e61530aa5288ab387b5235e8f4c713"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-skylakex.dll",
+      "bytes": 1038336,
+      "sha256": "ae415bbf30f0c0f445560849d135b1a04451fe4b160bac796276d34dd68a54bf"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-sse42.dll",
+      "bytes": 852992,
+      "sha256": "53d547c172f937f8a708a7ad3bb4004d4fd5671706f90c8d35287fd04f47a373"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-cpu-x64.dll",
+      "bytes": 854016,
+      "sha256": "c4406b216caec6d7f1a8cd3a5f2cb77ba0a74f78daddf94390fa1df80268c9f7"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml-vulkan.dll",
+      "bytes": 40652288,
+      "sha256": "1f38a59ef39672e6cdd6bf9fee272bf3f5377294cf419ce6b48b436961ddfc97"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml.dll",
+      "bytes": 58368,
+      "sha256": "96b6cde5921129e0a805276a0d28669d8b0ce8185c36d29297bcef8283636533"
+    },
+    {
+      "path": "assets/runtime/media/sd/ggml.txt",
+      "bytes": 1099,
+      "sha256": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"
+    },
+    {
+      "path": "assets/runtime/media/sd/libsharpyuv.dll",
+      "bytes": 24576,
+      "sha256": "897a0f56de4adfa236021bb41e0f6efda4e4db376e6ea150975189d455665711"
+    },
+    {
+      "path": "assets/runtime/media/sd/libwebm.txt",
+      "bytes": 1526,
+      "sha256": "17c029a902ad45a199dfe8e3a1c39305ab28d302b0703360c4a27351a4673dcb"
+    },
+    {
+      "path": "assets/runtime/media/sd/libwebp.dll",
+      "bytes": 373248,
+      "sha256": "3c462706f5c9d16bf60e34462d4735569d9e7e1736a7b216e3cda61b53a48667"
+    },
+    {
+      "path": "assets/runtime/media/sd/libwebp.txt",
+      "bytes": 1526,
+      "sha256": "17c029a902ad45a199dfe8e3a1c39305ab28d302b0703360c4a27351a4673dcb"
+    },
+    {
+      "path": "assets/runtime/media/sd/libwebpdemux.dll",
+      "bytes": 20480,
+      "sha256": "96adafd5bbd098c5a6443347b6d61dd44ca95818f637ffd065e5df4649486668"
+    },
+    {
+      "path": "assets/runtime/media/sd/libwebpmux.dll",
+      "bytes": 41984,
+      "sha256": "09f12af1664f14e80409fd754de7d7aa550d457c3ec9a041b8a0091601fd7323"
+    },
+    {
+      "path": "assets/runtime/media/sd/sd-cli.exe",
+      "bytes": 1944576,
+      "sha256": "2cdb780a85b1164351c700c256e5824e7af33943c7836fa206764e49c17c8bf2"
+    },
+    {
+      "path": "assets/runtime/media/sd/sd-server.exe",
+      "bytes": 3282944,
+      "sha256": "ebca4e3d2ec14e30123de252cb116078a7d64fa16795954014c7bb6dfb1726a6"
+    },
+    {
+      "path": "assets/runtime/media/sd/stable-diffusion.cpp.txt",
+      "bytes": 1082,
+      "sha256": "4e76049398df734a97db46f3bd4b5cbc460cb5f6bfaf737cdc3d6fbb8ab3de27"
+    },
+    {
+      "path": "assets/runtime/media/sd/stable-diffusion.dll",
+      "bytes": 39242752,
+      "sha256": "9afd079314056eb8b56281e05da0e79c3ec2484e5ffd117236ed3e63150d02e7"
+    },
+    {
+      "path": "assets/runtime/media/sd/start-server.bat",
+      "bytes": 1127,
+      "sha256": "5b30356ccffc41b74843a5136b545db8591eef1672e6b997b7e25399b6e45510"
+    },
+    {
+      "path": "assets/runtime/media/sd/start-server.sh",
+      "bytes": 1381,
+      "sha256": "3d409c246e2002a8028cac6ca8b67b87a6eab1a1ddcb93f5ebf62c0c92c6991f"
+    },
+    {
+      "path": "assets/runtime/media/sd/webm.dll",
+      "bytes": 328192,
+      "sha256": "6b9ffdddcd8292f643f4d41ca38e6675831be75016f8238a38e53ff07ca99d73"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-base.dll",
+      "bytes": 840704,
+      "sha256": "3142d5e5e24a2ae3557f8feeb1388d36ee29ad46ba3338856ba2784a859597ae"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-alderlake.dll",
+      "bytes": 1496576,
+      "sha256": "3ec095701397555c3fd41563d07f0d4acbb06db34a8f7b25f45057bdb98c2dae"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-cannonlake.dll",
+      "bytes": 1731584,
+      "sha256": "1aa16208b409b46266d22ef560974c61d8288ded0c534242530e62df735f9210"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-cascadelake.dll",
+      "bytes": 1700352,
+      "sha256": "0103b491e6a12608a4d0733e88660c49240551a2f7d15c4220470c6f2e038970"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-cooperlake.dll",
+      "bytes": 1709568,
+      "sha256": "c54a85f961d550a08f9edcbc07180f99188b188d81e6de52a5b2c3bbe1a66bc1"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-haswell.dll",
+      "bytes": 1503232,
+      "sha256": "fb6cbe2fb9ed5fda47b83e7e7ed22e3602bd6b5b29b7478c8857827fbff3063c"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-icelake.dll",
+      "bytes": 1709056,
+      "sha256": "83e57df06525ba8ba63becbd1a18ac934ac185d7060dd9b9e043990e48f361ba"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-ivybridge.dll",
+      "bytes": 1370624,
+      "sha256": "280b52569b0da9f3b284f2897f6d982b38924df9dfcaeb6a21b388a7ee0578d0"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-piledriver.dll",
+      "bytes": 1365504,
+      "sha256": "16da070f89556684d31d241a60a4a5d019da1bc4548a16fd8b0f471b179bd339"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-sandybridge.dll",
+      "bytes": 1340416,
+      "sha256": "1b4eb9ee95b230233d722eef192852ab2bae14836ebf17c865ce112455bb8870"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-sapphirerapids.dll",
+      "bytes": 1988608,
+      "sha256": "01508df1a28c401d01c35ed6a824b69000f25f3dcd95b76b8ecf261c54416634"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-skylakex.dll",
+      "bytes": 1722880,
+      "sha256": "e46e54b12c60949cef732354c985c7ff66830fb024b7f15c9d76fe2a8e271561"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-sse42.dll",
+      "bytes": 963584,
+      "sha256": "ee28850ff8e69d0ab15741695b56c97d3b3927253fb06a9fb2cb7abbc20177b9"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-x64.dll",
+      "bytes": 956928,
+      "sha256": "91ea49353c4aea6d600cb4842e335828f5035fb7521a9e711a2d8bf280967e66"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-cpu-zen4.dll",
+      "bytes": 1718272,
+      "sha256": "8417ef71b64cab77104332d91fbf6a6790951ed07b9444f959776c667fcb0d32"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-rpc-server.exe",
+      "bytes": 121344,
+      "sha256": "dde6fbff1a2e2f6256132e09638facb4048f27833c2fea130ab02c2d6a8601db"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml-rpc.dll",
+      "bytes": 234496,
+      "sha256": "fcdeadf18e315bebdcc9cbd3873d6ce6ea7e68174514e7d5cff138d85d9be5d2"
+    },
+    {
+      "path": "assets/runtime/win-cpu/ggml.dll",
+      "bytes": 78848,
+      "sha256": "2dcc36ec7bf96f48206679124fe875c2a8f3e86a4c0438ac17bb6fc24122369d"
+    },
+    {
+      "path": "assets/runtime/win-cpu/libomp.dll",
+      "bytes": 856064,
+      "sha256": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40"
+    },
+    {
+      "path": "assets/runtime/win-cpu/LICENSE-llama.cpp",
+      "bytes": 1078,
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+    },
+    {
+      "path": "assets/runtime/win-cpu/LICENSE-LLVM-OpenMP",
+      "bytes": 19741,
+      "sha256": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-batched-bench-impl.dll",
+      "bytes": 62464,
+      "sha256": "f3d9e473d0769fc62a4531f4856582c5bb68ea385ce631a41d2e8a0b735e946f"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-batched-bench.exe",
+      "bytes": 10240,
+      "sha256": "2c25d30f812673cc6942200d342c5a606ba1cc081a7225b3afaad5f6434ee73b"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-bench-impl.dll",
+      "bytes": 408576,
+      "sha256": "2c9c13cb2f11bb93740d26f9286f6922da753d92b0607884f6827c088b41b8e9"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-bench.exe",
+      "bytes": 9728,
+      "sha256": "1002fbffb59c6f52e8b11082e35f055a496ded1ae86f5c760258ba58a63cecc1"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-cli-impl.dll",
+      "bytes": 3417088,
+      "sha256": "a9b8e55b7c3b2e261a9d72f101ac68d7d6f49e20f54c20e656bafee833edf7be"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-cli.exe",
+      "bytes": 9728,
+      "sha256": "92aca23d1c3fd3f2c5442df493d4cb0e45e204af12648a532c3ad4121735ebed"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-common.dll",
+      "bytes": 8622592,
+      "sha256": "a5d1258ba96f061772f4cf5cdefb3e45e2d38a5412b8343063d4689c80099e2d"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-completion-impl.dll",
+      "bytes": 140800,
+      "sha256": "adf32db8008c925ffd79ceb9b29a6ab0297b7db2d723dffa380103adfcaee89a"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-completion.exe",
+      "bytes": 10240,
+      "sha256": "547c085c50d59c0507e749242639a969b2aedc280b7a1f838cba9fba2e7fdaea"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-connect.exe",
+      "bytes": 11473920,
+      "sha256": "9f2bdd778f96971995a80add8d6b2478c156f799933337a19dbf80cdaad21b1d"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-fit-params-impl.dll",
+      "bytes": 48128,
+      "sha256": "95a46bcae39e9ee225a585275c39f403091c87e74483edb79ca32f7e08394585"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-fit-params.exe",
+      "bytes": 10240,
+      "sha256": "7adcab0ef3a3584b22160572b8829db7d3315228700815ca04a35ff020efb717"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-gemma3-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-gguf-split.exe",
+      "bytes": 61952,
+      "sha256": "ca742e083cac96f839174fe50758b5a978294db1e8eee5b94cad85e872bbb7ff"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-imatrix.exe",
+      "bytes": 254976,
+      "sha256": "915fc9ba518779b2437b81b5eb082fa3a63bcd950469987b584598a4e389ca21"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-llava-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-minicpmv-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-mtmd-cli.exe",
+      "bytes": 98304,
+      "sha256": "841a7387425b2e4c6624f6b7d392df83253d8fae4cfd17423b754035e7e1be1d"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-mtmd-debug.exe",
+      "bytes": 57344,
+      "sha256": "1fdef371cb1235948b962e62011db5283da9c85db44b7372716cb073ecc93f8a"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-perplexity-impl.dll",
+      "bytes": 198656,
+      "sha256": "5c34adf73d1c970dee26847fb32e3d858ef7c78f0efb8425936f7aee406b4c4f"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-perplexity.exe",
+      "bytes": 10240,
+      "sha256": "3229c392aa2fa5db8053355c68d7b38ac758ce4f2acb483d6624644798d5c3fe"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-quantize-impl.dll",
+      "bytes": 141312,
+      "sha256": "958b4d9293bae024e659825235a31619f929249ac35bb66c526b1e89732bfe1b"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-quantize.exe",
+      "bytes": 10240,
+      "sha256": "c6ddffbce05011b304a624da71da3a81c91f9d730a0b71064977aed9608541e6"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-qwen2vl-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-results.exe",
+      "bytes": 48128,
+      "sha256": "4e8a103001bc108ab0c7297e9b1012f04077af30f1e04c63f2de9395315c8ebd"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-server-impl.dll",
+      "bytes": 9830400,
+      "sha256": "1d2f85afd4cfd9fb0d71ecdadd43bb503d40eead02243e04c6b36f8a20f87b97"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-server.exe",
+      "bytes": 10240,
+      "sha256": "3f174185d1af380f434d674eb7df396a9c6246c7c3ea42379c46cdbf690ad784"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama-tokenize.exe",
+      "bytes": 60416,
+      "sha256": "c3e1854040c51523b3ec80fd7775d0867388cd8c6994914954e76c071b9d69d6"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama.dll",
+      "bytes": 3974656,
+      "sha256": "0110ca93c47629bf5c41a30bb8b4232f3ddc720771a0727b463941505602737e"
+    },
+    {
+      "path": "assets/runtime/win-cpu/llama.exe",
+      "bytes": 105984,
+      "sha256": "8fde6a155c1322faa3f85a6755a1b0954cd24e57b99d528f21c5529268aa1121"
+    },
+    {
+      "path": "assets/runtime/win-cpu/mtmd.dll",
+      "bytes": 3000320,
+      "sha256": "e0ef98b8cd2790e97e1f10681835ff7fa4376f7bd49c87cfd279b6203efa47bc"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-base.dll",
+      "bytes": 840704,
+      "sha256": "3142d5e5e24a2ae3557f8feeb1388d36ee29ad46ba3338856ba2784a859597ae"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-alderlake.dll",
+      "bytes": 1496576,
+      "sha256": "3ec095701397555c3fd41563d07f0d4acbb06db34a8f7b25f45057bdb98c2dae"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-cannonlake.dll",
+      "bytes": 1731584,
+      "sha256": "1aa16208b409b46266d22ef560974c61d8288ded0c534242530e62df735f9210"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-cascadelake.dll",
+      "bytes": 1700352,
+      "sha256": "0103b491e6a12608a4d0733e88660c49240551a2f7d15c4220470c6f2e038970"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-cooperlake.dll",
+      "bytes": 1709568,
+      "sha256": "c54a85f961d550a08f9edcbc07180f99188b188d81e6de52a5b2c3bbe1a66bc1"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-haswell.dll",
+      "bytes": 1503232,
+      "sha256": "fb6cbe2fb9ed5fda47b83e7e7ed22e3602bd6b5b29b7478c8857827fbff3063c"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-icelake.dll",
+      "bytes": 1709056,
+      "sha256": "83e57df06525ba8ba63becbd1a18ac934ac185d7060dd9b9e043990e48f361ba"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-ivybridge.dll",
+      "bytes": 1370624,
+      "sha256": "280b52569b0da9f3b284f2897f6d982b38924df9dfcaeb6a21b388a7ee0578d0"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-piledriver.dll",
+      "bytes": 1365504,
+      "sha256": "16da070f89556684d31d241a60a4a5d019da1bc4548a16fd8b0f471b179bd339"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-sandybridge.dll",
+      "bytes": 1340416,
+      "sha256": "1b4eb9ee95b230233d722eef192852ab2bae14836ebf17c865ce112455bb8870"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-sapphirerapids.dll",
+      "bytes": 1988608,
+      "sha256": "01508df1a28c401d01c35ed6a824b69000f25f3dcd95b76b8ecf261c54416634"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-skylakex.dll",
+      "bytes": 1722880,
+      "sha256": "e46e54b12c60949cef732354c985c7ff66830fb024b7f15c9d76fe2a8e271561"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-sse42.dll",
+      "bytes": 963584,
+      "sha256": "ee28850ff8e69d0ab15741695b56c97d3b3927253fb06a9fb2cb7abbc20177b9"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-x64.dll",
+      "bytes": 956928,
+      "sha256": "91ea49353c4aea6d600cb4842e335828f5035fb7521a9e711a2d8bf280967e66"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-cpu-zen4.dll",
+      "bytes": 1718272,
+      "sha256": "8417ef71b64cab77104332d91fbf6a6790951ed07b9444f959776c667fcb0d32"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-rpc-server.exe",
+      "bytes": 121344,
+      "sha256": "dde6fbff1a2e2f6256132e09638facb4048f27833c2fea130ab02c2d6a8601db"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-rpc.dll",
+      "bytes": 234496,
+      "sha256": "fcdeadf18e315bebdcc9cbd3873d6ce6ea7e68174514e7d5cff138d85d9be5d2"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml-vulkan.dll",
+      "bytes": 44866560,
+      "sha256": "25b27a2212528e6e705e3925dc715a622fcaab14adc6ce36e15d674ebad61099"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/ggml.dll",
+      "bytes": 78848,
+      "sha256": "2dcc36ec7bf96f48206679124fe875c2a8f3e86a4c0438ac17bb6fc24122369d"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/libomp.dll",
+      "bytes": 856064,
+      "sha256": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/LICENSE-LLVM-OpenMP",
+      "bytes": 19741,
+      "sha256": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-batched-bench-impl.dll",
+      "bytes": 62464,
+      "sha256": "f3d9e473d0769fc62a4531f4856582c5bb68ea385ce631a41d2e8a0b735e946f"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-batched-bench.exe",
+      "bytes": 10240,
+      "sha256": "2c25d30f812673cc6942200d342c5a606ba1cc081a7225b3afaad5f6434ee73b"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-bench-impl.dll",
+      "bytes": 408576,
+      "sha256": "2c9c13cb2f11bb93740d26f9286f6922da753d92b0607884f6827c088b41b8e9"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-bench.exe",
+      "bytes": 9728,
+      "sha256": "1002fbffb59c6f52e8b11082e35f055a496ded1ae86f5c760258ba58a63cecc1"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-cli-impl.dll",
+      "bytes": 3417088,
+      "sha256": "a9b8e55b7c3b2e261a9d72f101ac68d7d6f49e20f54c20e656bafee833edf7be"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-cli.exe",
+      "bytes": 9728,
+      "sha256": "92aca23d1c3fd3f2c5442df493d4cb0e45e204af12648a532c3ad4121735ebed"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-common.dll",
+      "bytes": 8622592,
+      "sha256": "a5d1258ba96f061772f4cf5cdefb3e45e2d38a5412b8343063d4689c80099e2d"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-completion-impl.dll",
+      "bytes": 140800,
+      "sha256": "adf32db8008c925ffd79ceb9b29a6ab0297b7db2d723dffa380103adfcaee89a"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-completion.exe",
+      "bytes": 10240,
+      "sha256": "547c085c50d59c0507e749242639a969b2aedc280b7a1f838cba9fba2e7fdaea"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-connect.exe",
+      "bytes": 11473920,
+      "sha256": "9f2bdd778f96971995a80add8d6b2478c156f799933337a19dbf80cdaad21b1d"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-fit-params-impl.dll",
+      "bytes": 48128,
+      "sha256": "95a46bcae39e9ee225a585275c39f403091c87e74483edb79ca32f7e08394585"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-fit-params.exe",
+      "bytes": 10240,
+      "sha256": "7adcab0ef3a3584b22160572b8829db7d3315228700815ca04a35ff020efb717"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-gemma3-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-gguf-split.exe",
+      "bytes": 61952,
+      "sha256": "ca742e083cac96f839174fe50758b5a978294db1e8eee5b94cad85e872bbb7ff"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-imatrix.exe",
+      "bytes": 254976,
+      "sha256": "915fc9ba518779b2437b81b5eb082fa3a63bcd950469987b584598a4e389ca21"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-llava-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-minicpmv-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-mtmd-cli.exe",
+      "bytes": 98304,
+      "sha256": "841a7387425b2e4c6624f6b7d392df83253d8fae4cfd17423b754035e7e1be1d"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-mtmd-debug.exe",
+      "bytes": 57344,
+      "sha256": "1fdef371cb1235948b962e62011db5283da9c85db44b7372716cb073ecc93f8a"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-perplexity-impl.dll",
+      "bytes": 198656,
+      "sha256": "5c34adf73d1c970dee26847fb32e3d858ef7c78f0efb8425936f7aee406b4c4f"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-perplexity.exe",
+      "bytes": 10240,
+      "sha256": "3229c392aa2fa5db8053355c68d7b38ac758ce4f2acb483d6624644798d5c3fe"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-quantize-impl.dll",
+      "bytes": 141312,
+      "sha256": "958b4d9293bae024e659825235a31619f929249ac35bb66c526b1e89732bfe1b"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-quantize.exe",
+      "bytes": 10240,
+      "sha256": "c6ddffbce05011b304a624da71da3a81c91f9d730a0b71064977aed9608541e6"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-qwen2vl-cli.exe",
+      "bytes": 27648,
+      "sha256": "940de8a2d239e31de19d2572c85156569f2024ebde5812d58692898216c92535"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-results.exe",
+      "bytes": 48128,
+      "sha256": "4e8a103001bc108ab0c7297e9b1012f04077af30f1e04c63f2de9395315c8ebd"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-server-impl.dll",
+      "bytes": 9830400,
+      "sha256": "1d2f85afd4cfd9fb0d71ecdadd43bb503d40eead02243e04c6b36f8a20f87b97"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-server.exe",
+      "bytes": 10240,
+      "sha256": "3f174185d1af380f434d674eb7df396a9c6246c7c3ea42379c46cdbf690ad784"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama-tokenize.exe",
+      "bytes": 60416,
+      "sha256": "c3e1854040c51523b3ec80fd7775d0867388cd8c6994914954e76c071b9d69d6"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama.dll",
+      "bytes": 3974656,
+      "sha256": "0110ca93c47629bf5c41a30bb8b4232f3ddc720771a0727b463941505602737e"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/llama.exe",
+      "bytes": 105984,
+      "sha256": "8fde6a155c1322faa3f85a6755a1b0954cd24e57b99d528f21c5529268aa1121"
+    },
+    {
+      "path": "assets/runtime/win-vulkan/mtmd.dll",
+      "bytes": 3000320,
+      "sha256": "e0ef98b8cd2790e97e1f10681835ff7fa4376f7bd49c87cfd279b6203efa47bc"
+    },
+    {
+      "path": "cordis.patch.yml",
+      "bytes": 128,
+      "sha256": "c5f26f5bba8bd4df5a7099425bd36b084314c7533f0ccea412aa14cb43733783"
+    },
+    {
+      "path": "docs/iteration/2026-11-30.md",
+      "bytes": 6069,
+      "sha256": "d7bc7008efa3b652fb237d416dd8c055c511f1db28d0357e069a03a9d808321b"
+    },
+    {
+      "path": "docs/iteration/2026-12-01.md",
+      "bytes": 5579,
+      "sha256": "b248ed12194c2e241c6a04916662b528901d3c9e2674a07ae2c0e5318554ffdc"
+    },
+    {
+      "path": "docs/iteration/2026-12-02.md",
+      "bytes": 6584,
+      "sha256": "c3c8d44654ab027013456dfbdb968a8acaf2daa1b5933347d6fe63bd6483368b"
+    },
+    {
+      "path": "docs/iteration/2026-12-03.md",
+      "bytes": 6841,
+      "sha256": "5a1f25b0b29d18bcf4e19cfaadc5024bd865f7b10d4a6ac77de9e23ad98f84c5"
+    },
+    {
+      "path": "docs/iteration/2026-12-04.md",
+      "bytes": 15415,
+      "sha256": "96965ee504bcdf085f0b3875b975065776dfaa99c1de1cb00de3fc4df5039132"
+    },
+    {
+      "path": "docs/iteration/2026-12-05.md",
+      "bytes": 26827,
+      "sha256": "4896a8864f38726019538ab4f21d80459855db21ba31f3b4654911d8eadb8309"
+    },
+    {
+      "path": "docs/iteration/2026-12-06-1.0.5.md",
+      "bytes": 2619,
+      "sha256": "5f720c20522095b7323a7ea1f8715fc169fc3434b6f046f417b9da077832f6f2"
+    },
+    {
+      "path": "docs/iteration/2026-12-06.md",
+      "bytes": 4043,
+      "sha256": "609f97132ed8caa55d6794d5b7b0d7441aef80fc2530abf8ce1647f1ef0b4303"
+    },
+    {
+      "path": "docs/iteration/budget-levels.png",
+      "bytes": 126380,
+      "sha256": "44e2896fbe1b733c515402a82355f0264e7726e7db07f8ee2b4225504e524ad2"
+    },
+    {
+      "path": "docs/iteration/budget-levels.svg",
+      "bytes": 3643,
+      "sha256": "d3354ad0f99dd2fe35bb71b6f34ee0e7f4d94227a5b2cdfecd71b7af5c9b98d5"
+    },
+    {
+      "path": "INSTALL.md",
+      "bytes": 2525,
+      "sha256": "72de129eadbef12a12e5faac592dc76b314c9a5b7859a91276a628113026ce97"
+    },
+    {
+      "path": "lib/client.js",
+      "bytes": 341158,
+      "sha256": "c73f23cc82a55744485919c840ce0ba17390ca0ec9e3812a4da165369910af72"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1066,
+      "sha256": "53968e8efff6b8fd9328782d3f81983bcacdc4e09b245d298f00444fbcf01f04"
+    },
+    {
+      "path": "package.json",
+      "bytes": 3979,
+      "sha256": "9120280f44f2d495c7487ffa2436a2680d64aace1936673b3de971ffa14638ab"
+    },
+    {
+      "path": "README.md",
+      "bytes": 6556,
+      "sha256": "7d7af7ae00030725b5486d6fa97cddc86da69aac119f4ede3c97b3939467cc93"
+    },
+    {
+      "path": "RELEASE_NOTES.md",
+      "bytes": 2666,
+      "sha256": "40b8c95ee82441c8000693c06ef5220cd038539e212861867fb2e6747900cf62"
+    },
+    {
+      "path": "scripts/audit-model-context.mjs",
+      "bytes": 2206,
+      "sha256": "0722a936adb707e5b36a5adc69052e2d31132dc6e7c869a4fbfaf006b070c96a"
+    },
+    {
+      "path": "scripts/golden.mjs",
+      "bytes": 1800,
+      "sha256": "9e6b12bcd1ab8a4784eeb917cfe9affca76ab799469239a3f7fdf5490976933d"
+    },
+    {
+      "path": "scripts/pack.mjs",
+      "bytes": 14771,
+      "sha256": "df19d705acca2c12487b68fc1af3128c9c4ad9c48df4c262daf626c9d19ca4b6"
+    },
+    {
+      "path": "scripts/portable.mjs",
+      "bytes": 2552,
+      "sha256": "1d1520c01d48ca4ecee51be1f44bb5ca9be36e0a8006efea610591fd4175c2e2"
+    },
+    {
+      "path": "scripts/preview-budget.mjs",
+      "bytes": 4757,
+      "sha256": "8125ad17da0c7bb4ea7134c683bd7676b34fc444a31025c243fe7c58ff8a8077"
+    },
+    {
+      "path": "scripts/probe-resolve.mjs",
+      "bytes": 856,
+      "sha256": "05c2c270b12583bf48453528ca62d6653b6e291fa53a2ecd14e75596a1a60402"
+    },
+    {
+      "path": "scripts/probe-runtime.mjs",
+      "bytes": 1374,
+      "sha256": "fd779a8002cefdb3a6bd18ce96ab260382e309eb4f9cf844a0e240ac7ddb71d9"
+    },
+    {
+      "path": "scripts/probe-snapshot.mjs",
+      "bytes": 695,
+      "sha256": "1dbc7cf99183b8269a3c2472144b39e14fe42a1623250a536ccb906a37b82023"
+    },
+    {
+      "path": "scripts/probe-stream.mjs",
+      "bytes": 1807,
+      "sha256": "35063eb94c17a22c4545a03ac65deebedb7ab982149ec93604a1a9902b823688"
+    },
+    {
+      "path": "scripts/smoke-api.mjs",
+      "bytes": 1554,
+      "sha256": "eb3414656a608bd9b229b32d4c7d17400c7d84b0884d8aa04813614b4862acc7"
+    },
+    {
+      "path": "scripts/smoke-media-layout.mjs",
+      "bytes": 1324,
+      "sha256": "3703bbcb21a53cdee7d940e742d2ecf2ccfd2c68d4a3804ee6f29042479d9d99"
+    },
+    {
+      "path": "scripts/smoke-media.mjs",
+      "bytes": 1244,
+      "sha256": "8fa187479c0de08dc5686cae531688f935b868b53b8b90f373c0b636ecca3281"
+    },
+    {
+      "path": "scripts/test-ask-loop.mjs",
+      "bytes": 5849,
+      "sha256": "5e18437a9a543dc7a34f630b531bc38bee41664c6580ee7d1ffcddfa6e942c34"
+    },
+    {
+      "path": "scripts/test-audit-fixes.mjs",
+      "bytes": 4215,
+      "sha256": "08008f593a1943108d78f70b80b90687d447012b603442072d5a8ed0987c8cd7"
+    },
+    {
+      "path": "scripts/test-bridge.mjs",
+      "bytes": 8381,
+      "sha256": "d316e5c3a0ce42550ee624aa1e2f03bbf8b317c2ecdd0a2f302a97618cdd198f"
+    },
+    {
+      "path": "scripts/test-budget.mjs",
+      "bytes": 6460,
+      "sha256": "6201cfe3d7ff7aa2ee1cda083edb6ed869765fe9f13faf40948b1eb6bcd47a0b"
+    },
+    {
+      "path": "scripts/test-client-compat.mjs",
+      "bytes": 6881,
+      "sha256": "addea08fbd92e8bbb272fb8a6231df23d34d1c2eed8ad3050ef31d7cc0a8c096"
+    },
+    {
+      "path": "scripts/test-codegen.mjs",
+      "bytes": 2575,
+      "sha256": "1bc1211479a3bc2dc9f5c527ae17e3a2e43adde395731bb69e6b7e4685211943"
+    },
+    {
+      "path": "scripts/test-compact.mjs",
+      "bytes": 11359,
+      "sha256": "38b4592acdc830831031ca2c406e8e412ad031ee777d5438140866e87a2d8ffd"
+    },
+    {
+      "path": "scripts/test-ctx.mjs",
+      "bytes": 11006,
+      "sha256": "c2b8def95cea3a470f1c062d44f3119fdc8799a5bb7f09bbb1b96f41e960b0ab"
+    },
+    {
+      "path": "scripts/test-disk-runtime.mjs",
+      "bytes": 3254,
+      "sha256": "6d26efd75af7979204ab6de4e0093dc18b5e88fa3f929e8c2874e8e6b14cc203"
+    },
+    {
+      "path": "scripts/test-disktui.mjs",
+      "bytes": 13598,
+      "sha256": "abc339d769b9c2bac8b45d5c5359f4dc86aa4144185761ac6dce6bebae024d77"
+    },
+    {
+      "path": "scripts/test-harness-patch.mjs",
+      "bytes": 1073,
+      "sha256": "3a9903759e8a5674b820c03d478be88f27c2fde755df1f404d8796e209774069"
+    },
+    {
+      "path": "scripts/test-host.mjs",
+      "bytes": 5256,
+      "sha256": "c2d589320f1111ecd1a720e77e3f8d566e5cf34de3d5847d4c61cf1def97bbe9"
+    },
+    {
+      "path": "scripts/test-kv.mjs",
+      "bytes": 1801,
+      "sha256": "5cf8b5ee2d8629178a78f69c92fa10697f744175a6b2290a11da257c8cce6769"
+    },
+    {
+      "path": "scripts/test-lang.mjs",
+      "bytes": 1343,
+      "sha256": "2c2801308619bac4e69dfb29de973937193a0a29ccaf7a918dc166a1e64357f9"
+    },
+    {
+      "path": "scripts/test-media-prompt.mjs",
+      "bytes": 1947,
+      "sha256": "6578b8a4e67e69fddf3295d474bb8c6604c3abb1045e0bf08208d3a64a9377a1"
+    },
+    {
+      "path": "scripts/test-media.mjs",
+      "bytes": 1282,
+      "sha256": "545afaa8a04133da910a64db37bc3c1d2c94d0e3ca6a06345b91f23d91405799"
+    },
+    {
+      "path": "scripts/test-output-cap.mjs",
+      "bytes": 3916,
+      "sha256": "be30da9380bb1a5e19a3e6ac439e729d657af4ade19f3bfc50b193984ee9fc3c"
+    },
+    {
+      "path": "scripts/test-payload.mjs",
+      "bytes": 10832,
+      "sha256": "df7ef5444e11d3edb851bc127da282de50ec6d3413e6ef2fe46c1e045917ee0c"
+    },
+    {
+      "path": "scripts/test-probe.mjs",
+      "bytes": 8335,
+      "sha256": "05463502a16bb6a885ec14dfbd241f701badfa1d2fb24c4a65c584844ed5e835"
+    },
+    {
+      "path": "scripts/test-search-loop.mjs",
+      "bytes": 3993,
+      "sha256": "298aa88ac2c46433154700b9ac69abd6351717d9965ef85e93209a26a49bb7ab"
+    },
+    {
+      "path": "scripts/test-skill-loop.mjs",
+      "bytes": 9704,
+      "sha256": "0413f64508a2d40f3b61a627c4dd31a4a9e40147f27e8e6210a63ac46b2e14fd"
+    },
+    {
+      "path": "scripts/test-supply.mjs",
+      "bytes": 7058,
+      "sha256": "a5ce9407561e58e249293b58c18a14635ab061081dcb6d1fa940f27aa25835ec"
+    },
+    {
+      "path": "scripts/test-tokens.mjs",
+      "bytes": 13087,
+      "sha256": "433dcd10a236a7779563d5730171687b72912ae1be37b4be1618525e78674bfb"
+    },
+    {
+      "path": "scripts/test-write-monitor.mjs",
+      "bytes": 2555,
+      "sha256": "8948d2c37f050746120860efff2050dff6465a0223dc22f4101c33c987728505"
+    },
+    {
+      "path": "scripts/tmp-gateway-media-test.mjs",
+      "bytes": 1777,
+      "sha256": "7df93ecd54a9bd908937a7ef1f99fe96f1401f72b4cc97c7ac355df3c274de8e"
+    },
+    {
+      "path": "scripts/tmp-gateway-video-test.mjs",
+      "bytes": 1159,
+      "sha256": "5f5d00bf123b24a954dea6309e2b325097e685f927a65d510754975cfed21279"
+    },
+    {
+      "path": "scripts/tmp-new-video.mjs",
+      "bytes": 745,
+      "sha256": "8b9d139a2b1ffe210a84ecd5a2c4aea47d23a58375d38a3e633e0040c3b14ae9"
+    },
+    {
+      "path": "src/api-service.mjs",
+      "bytes": 28943,
+      "sha256": "6776198492c0c8e0eb826a26db54881e43f91d0dfd96c93e7212158f83ecb729"
+    },
+    {
+      "path": "src/audio.mjs",
+      "bytes": 7237,
+      "sha256": "a65b0afb61340b9d333d7f53b655a59d1934af8bbc5c6d352db9861c3fbd2c7f"
+    },
+    {
+      "path": "src/bench.mjs",
+      "bytes": 11646,
+      "sha256": "d4181e5e5bc48723a22732c646ddf4b18fe44030244048e106977888c350d488"
+    },
+    {
+      "path": "src/budget.mjs",
+      "bytes": 2985,
+      "sha256": "a26fd1162ecd80f9fe883e677afd8acea72a1e061367291e38fec78951e3be09"
+    },
+    {
+      "path": "src/capabilities.mjs",
+      "bytes": 13682,
+      "sha256": "b16ae56c665df352cee332aeb7691dd41c4827855919f924e6fcd201e7c5d06b"
+    },
+    {
+      "path": "src/catalog-update.mjs",
+      "bytes": 7933,
+      "sha256": "db0049f83d51052d59ff6cab05b4b56ad4664df734c2de5663f0c6da445bd245"
+    },
+    {
+      "path": "src/catalog.mjs",
+      "bytes": 48358,
+      "sha256": "8f844178a3cc21c03bce5dff1b1838946a2473f9c156cfef5852b0d41a369ad1"
+    },
+    {
+      "path": "src/codegen.mjs",
+      "bytes": 6604,
+      "sha256": "64c66eeebd70950bf7705b3d9e883e63e5ac2a9300eb32cfdd5721fd6f0dd997"
+    },
+    {
+      "path": "src/compact.mjs",
+      "bytes": 16817,
+      "sha256": "dfdf2c9acb8c050f017c25d7625ebcb15955e3f93085afb704b57a631c5c079b"
+    },
+    {
+      "path": "src/context.mjs",
+      "bytes": 3546,
+      "sha256": "0367a223651b32fa83fdf9efc546c3dba7b88733a534cc130b2cef8450e73127"
+    },
+    {
+      "path": "src/diagnostics.mjs",
+      "bytes": 4143,
+      "sha256": "4d15492af7a9c3ec6ab4149eedfb164d21896c444bc162dee75ca1becc8d40f3"
+    },
+    {
+      "path": "src/diskinfer.mjs",
+      "bytes": 14307,
+      "sha256": "dde668a840473277a99383b83df57862377f74c9072802faf4feb96b1a795a71"
+    },
+    {
+      "path": "src/download.mjs",
+      "bytes": 26039,
+      "sha256": "9725e4ae8fb35324ad4889c76b6de6ab27500bc8f927697441735fe8bb2b1566"
+    },
+    {
+      "path": "src/drill.mjs",
+      "bytes": 2203,
+      "sha256": "8f3b3ccc10db8eb75059e9e3728cd312c63821c5bebb565815d0cb985e292dc9"
+    },
+    {
+      "path": "src/errors.mjs",
+      "bytes": 4920,
+      "sha256": "70d30add4112febb6a84ce6d54ba59457a6c7e27616f8cfab8385e28bbd7e25d"
+    },
+    {
+      "path": "src/external-import.mjs",
+      "bytes": 4785,
+      "sha256": "d0c0e61c3a60aa44c416d5a096ba1c31993e2b03f9c2a4b246c7cbbb9134b3aa"
+    },
+    {
+      "path": "src/gateway.mjs",
+      "bytes": 143882,
+      "sha256": "d52e60921940a076181bdba30b688ad14b817c5be76b7b3c1d476d0361cd7da0"
+    },
+    {
+      "path": "src/gguf-tools.mjs",
+      "bytes": 8222,
+      "sha256": "e462ca130fa9bfa01c33f4eb4c15928b0c19d6669a8e8da63a6ac685173dfb0f"
+    },
+    {
+      "path": "src/hardware.mjs",
+      "bytes": 11237,
+      "sha256": "e9ed1c2a1d651bc92628d11a2c0c594a89e72001c8327da7da90dc6647513c1d"
+    },
+    {
+      "path": "src/harness.mjs",
+      "bytes": 28761,
+      "sha256": "7309c34e94b38e9312b5efb72058e7f9c024b54e4de962b728add2cfbe5098d5"
+    },
+    {
+      "path": "src/importer.mjs",
+      "bytes": 7026,
+      "sha256": "7b64a09aa52e27995a990bcc6708aa36a044afc79928de3abdfa7ae244fa50e7"
+    },
+    {
+      "path": "src/index.mjs",
+      "bytes": 36914,
+      "sha256": "c01e5bab036c61469d03053358bd46b76ee405590b89b4d8a435161cc803587b"
+    },
+    {
+      "path": "src/media-catalog.mjs",
+      "bytes": 19871,
+      "sha256": "9d5c55f925fae28746ec2d94337e4020b407a630aaa9263e4fc734a3712eda00"
+    },
+    {
+      "path": "src/media-engine.mjs",
+      "bytes": 42190,
+      "sha256": "c3be0d7f8831ce5119b702d9602c2279ac212d407fe24a3e12f0ffa69bd16323"
+    },
+    {
+      "path": "src/media-queue.mjs",
+      "bytes": 6437,
+      "sha256": "37a14918b12f261b9af1576379ab511538b6a8bccb3c6a072b070c5509119474"
+    },
+    {
+      "path": "src/media.mjs",
+      "bytes": 12765,
+      "sha256": "a97b7592d86569cec544bba55c596db89bb9833ade0fe48cfe15980ae22ad4ef"
+    },
+    {
+      "path": "src/metrics.mjs",
+      "bytes": 4030,
+      "sha256": "c9e5a2066eb2472ca55df9b8963b10ad39085bf77982b330d842c2f91a66fc25"
+    },
+    {
+      "path": "src/probe.mjs",
+      "bytes": 17538,
+      "sha256": "e75dd624d07b10021d26e5de41fb0cebecc36c9984490879ed4fd2453e66f86e"
+    },
+    {
+      "path": "src/quantize.mjs",
+      "bytes": 6904,
+      "sha256": "6e17f640078d3a7069e71f75ae13cd32bf8340c676da639359ab1c0d526049d5"
+    },
+    {
+      "path": "src/rag.mjs",
+      "bytes": 8810,
+      "sha256": "0ce503e2b3e8e4ff7e37ee930e094bb7e13bad8e556f173ed18dd0e5bc58fb59"
+    },
+    {
+      "path": "src/replay.mjs",
+      "bytes": 7346,
+      "sha256": "3d796b49c8a44c14fb17ecdd3d4cdeb8b1eff551328c0f60358ee4964abb5e95"
+    },
+    {
+      "path": "src/repomap.mjs",
+      "bytes": 6084,
+      "sha256": "f9bde368ca8d502ff85f0d469ffe441de131049bf1fadc6292ad53baa6d200c5"
+    },
+    {
+      "path": "src/runtime.mjs",
+      "bytes": 91931,
+      "sha256": "46df452077e5a2592399a451609d5bd8bb6a57a6fa79555451ca3ba7cd615f9f"
+    },
+    {
+      "path": "src/self-update.mjs",
+      "bytes": 16908,
+      "sha256": "27e3d775285e73d2a0d3c1333244a0f6af470d31ff8b88c153e38fcc643a278d"
+    },
+    {
+      "path": "src/service.mjs",
+      "bytes": 61790,
+      "sha256": "81f77e98cad1db7563dba03ff3d3626914a72ff589b58e5005d9ed56f6184cf9"
+    },
+    {
+      "path": "src/settings.mjs",
+      "bytes": 19448,
+      "sha256": "89c63ed8de876d535a1fd0d5af5ccf39132e2dd16b2513810b9e1aad1ec0597c"
+    },
+    {
+      "path": "src/supply.mjs",
+      "bytes": 14663,
+      "sha256": "a0a0257d20461282f54361c8183523adf6986f26496a4fcefbdb8ae1bcc1a9e8"
+    },
+    {
+      "path": "src/tokens.mjs",
+      "bytes": 15864,
+      "sha256": "f13b59e42450b9ec501748ddd3ec465a08edf182a17355fb7bc8f261a6987990"
+    },
+    {
+      "path": "src/write-monitor.mjs",
+      "bytes": 3884,
+      "sha256": "980c5b95853ecbc8488761b005cebea6891815a58e370a1680aa2ecc8d163c87"
+    }
+  ]
+}

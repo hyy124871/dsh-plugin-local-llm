@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { ensureDir, expandHome, DATA_DIR } from './settings.mjs';
+import { ensureDir, expandHome, DATA_DIR, writeJsonAtomicSync } from './settings.mjs';
 import { listRepoFiles, fileUrls, freeGB, formatBytes } from './download.mjs';
 import { MEDIA_FAMILIES, findMediaFamily } from './media-catalog.mjs';
 
@@ -59,9 +59,7 @@ function persistMediaJobs() {
       ...publicMediaJob(j),
       components: j.components.map((c) => ({ repo: c.repo, path: c.path, target: c.target, dest: c.dest, size: c.size, gb: c.gb })),
     }));
-    const tmp = MEDIA_JOBS_FILE + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
-    fs.renameSync(tmp, MEDIA_JOBS_FILE);
+    writeJsonAtomicSync(MEDIA_JOBS_FILE, list);
   } catch { /* ignore */ }
 }
 
@@ -266,7 +264,7 @@ export async function startMediaDownload(cfg, familyId, opts = {}) {
         createdAt: new Date().toISOString(),
       };
       ensureDir(path.join(root, '_manifests'));
-      fs.writeFileSync(path.join(root, '_manifests', family.id + '.json'), JSON.stringify(manifest, null, 2), 'utf8');
+      writeJsonAtomicSync(path.join(root, '_manifests', family.id + '.json'), manifest);
       job.status = 'done';
       persistMediaJobs();
     } catch (e) {

@@ -6,7 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, patchConfig, ensureDir, DATA_DIR } from './settings.mjs';
-import { recommendedContext, selectedContext } from './runtime.mjs';
+import { recommendedContext, selectedContext, serverStatus } from './runtime.mjs';
+import { effectiveCapabilities, outputLimitFor } from './capabilities.mjs';
 import { mediaModelList } from './media-engine.mjs';
 
 export const PROVIDER_ID = 'local-llm';
@@ -111,16 +112,13 @@ function localLimits(cfg) {
 /**
  * 输出上限不能一刀切 1024：
  * 256K 窗口只给 1024 completion，用户写长文会立刻被“输出 token 上限”截断。
- * 这里按模型实际窗口分档，最大 32768；同时保证不超过窗口的 1/4，
- * 小窗口（MiniCPM Q8 的 8192）仍留出历史和 headroom。
+ * 这里按模型实际窗口分档，最大 32768：
+ * - ≤8K：最多 1/4，给历史和 headroom 留空间；
+ * - 16–32K：约 1/3；
+ * - ≥64K：最多 1/2，并封顶 32768。
+ * 网关还会按“当前输入实际占用的 token”再收紧，不会真的把总量塞爆。
  */
-function outputLimitFor(contextWindow) {
-  const c = Math.max(4096, Number(contextWindow) || 4096);
-  // 与 gateway 的 max_tokens 规则保持一致：最多吃掉 1/4 上下文，普通请求上限 32768。
-  // 65K → 16384，32K → 8192，16K → 4096；避免 Harness 以为 8192、网关却给 16K 的两套账。
-  const out = Math.max(1024, Math.min(32768, Math.floor(c / 4)));
-  return Math.max(256, Math.min(out, Math.floor(c / 4)));
-}
+// 输出分档公式在 capabilities.mjs 统一维护；网关 / tokens / Harness 共用。
 
 // 顶层 compaction 兜底取所有本地模型里最小的输出预算，避免 Q8 小窗口被
 // 256K 模型的 32K completion 预留挤成负预算；每个模型自己的 policy 仍然用各自上限。
@@ -253,8 +251,35 @@ function hasCompactionPatch(models, policy) {
   if (!block.includes('provider: ' + PROVIDER_ID)) return false;
   if (!block.includes('headroomTokens: ' + policy.headroom)) return false;
   if (!block.includes('maxTokens: ' + topOutputLimit(models, policy.maxTokens))) return false;
-  return models.every((m) => block.includes('model: ' + m.modelId + '\n')
+  const modelLine = (id) => new RegExp('^[ \\t]+model: ' + String(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\t]*$', 'm');
+  return models.every((m) => modelLine(m.modelId).test(block)
     && block.includes('maxTokens: ' + outputLimitFor(m.contextWindow || policy.ctx)));
+}
+
+/** BUG-5 fixture：独立测试按行精确匹配，避免 `local-qwen3.5-2b` 误命中 `local-qwen3.5`。 */
+export function compactionModelLineMatches(block, modelId) {
+  return new RegExp('^[ \\t]+model: ' + String(modelId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\t]*$', 'm')
+    .test(String(block || ''));
+}
+
+function stripCompactionBlock(text) {
+  const { start, end } = readCompactionPatch();
+  if (start < 0) return String(text || '');
+  return String(text || '').slice(0, start) + String(text || '').slice(end);
+}
+
+function backupCompactionFile(file) {
+  const stamp = Date.now();
+  try { fs.copyFileSync(file, `${file}.bak-local-llm-${stamp}`); } catch { /* ignore */ }
+  try {
+    const dir = path.dirname(file);
+    const base = path.basename(file) + '.bak-local-llm-';
+    const olds = fs.readdirSync(dir)
+      .filter((n) => n.startsWith(base))
+      .map((n) => path.join(dir, n))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    for (const old of olds.slice(5)) { try { fs.rmSync(old, { force: true }); } catch { /* ignore */ } }
+  } catch { /* ignore */ }
 }
 
 /** 兜底：configEditor 无法编辑 base insert 里的 compaction-basic 时，直接写 profile patch。 */
@@ -262,11 +287,32 @@ async function writeCompactionPatch(models, policy) {
   const { text, start, end } = readCompactionPatch();
   const block = compactionPatchBlock(models, policy);
   const next = start < 0 ? text.replace(/\s*$/, '\n') + block : text.slice(0, start) + block + text.slice(end).replace(/^\s*\n/, '\n');
+  // 写前校验：除 compaction-basic 块外，原文件字节必须保持不变；写后重新解析再比一次。
+  if (start >= 0 && stripCompactionBlock(next) !== stripCompactionBlock(text)) {
+    throw new Error('拒绝写入：compaction-basic 块边界之外的内容发生了变化');
+  }
   const file = editor().documentPath;
-  try { fs.copyFileSync(file, file + '.bak-local-llm'); } catch { /* ignore */ }
+  backupCompactionFile(file);
   const tmp = file + '.tmp-local-llm';
   fs.writeFileSync(tmp, next, { encoding: 'utf8', mode: 0o600 });
+  try {
+    const fd = fs.openSync(tmp, 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch { /* Windows 上部分文件系统不支持 fsync，继续 rename */ }
   fs.renameSync(tmp, file);
+  const reparsed = fs.readFileSync(file, 'utf8');
+  if (stripCompactionBlock(reparsed) !== stripCompactionBlock(next)) {
+    // 写坏时从最近的带时间戳备份恢复，避免用户回滚到上一次坏版本。
+    try {
+      const dir = path.dirname(file);
+      const base = path.basename(file) + '.bak-local-llm-';
+      const newest = fs.readdirSync(dir).filter((n) => n.startsWith(base))
+        .map((n) => path.join(dir, n))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+      if (newest) fs.copyFileSync(newest, file);
+    } catch { /* ignore */ }
+    throw new Error('写入后重新解析失败：profile patch 结构已变化，已尝试恢复备份');
+  }
   // 写 patch 后触发一次普通 configEditor 编辑，让 Loader 读到新增的 compaction 条目并热加载。
   try {
     const entry = providerEntry() || findEntry('agent-default-model');
@@ -434,13 +480,26 @@ async function syncProviderInner(cfg, models, opts = {}) {
   }
   // 每个模型按本机显存计算“真正能全量进 GPU 的最大上下文”，
   // 不能把 2B 的 256K 声明值直接写给 Harness：2B 的 256K KV 放不进 2GB。
+  // 已经运行的模型更要以 /props 的真实 n_ctx 为准；R1 14B 用户选 128K，
+  // 实际 CPU 回退只起得来 8K，写 128K 会让 Harness 按 128K 塞工具。
+  const live = serverStatus();
+  const liveCtx = live.status === 'running' ? Number(live.ctx) || 0 : 0;
   const modelsWithCtx = await Promise.all(models.map(async (m) => {
-    let contextWindow = selectedContext(cfg, m);
+    const running = live.status === 'running' && (
+      (live.modelId && m.modelId && live.modelId === m.modelId)
+      || (live.modelPath && m.firstGguf && String(live.modelPath).toLowerCase() === String(m.firstGguf).toLowerCase())
+    );
+    let contextWindow = running ? liveCtx : 0;
     if (!contextWindow) {
       try { contextWindow = await recommendedContext(cfg, m); } catch { /* fallback below */ }
     }
-    if (!contextWindow) contextWindow = Math.min(Number(m.contextLength) || Number(cfg.runtime.ctx) || 4096, Number(cfg.runtime.ctx) || 1048576);
-    return { ...m, contextWindow };
+    if (!contextWindow) contextWindow = selectedContext(cfg, m)
+      || Math.min(Number(m.contextLength) || Number(cfg.runtime.ctx) || 4096, Number(cfg.runtime.ctx) || 1048576);
+    return {
+      ...m,
+      contextWindow,
+      capabilities: running ? effectiveCapabilities(m.capabilities, live) : m.capabilities,
+    };
   }));
   const fingerprint = JSON.stringify({
     b: baseURL,

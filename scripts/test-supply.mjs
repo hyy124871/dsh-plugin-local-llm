@@ -85,6 +85,14 @@ const bridge = toolBridgePrompt([
 ], 400);
 ok(bridge.includes('read_file'), '工具目录含名字');
 ok(bridge.length <= 420, '工具目录上限');
+ok(bridge.includes('tool_calls'), '极小预算仍保留尾部 tool_calls 指令');
+const many = Array.from({ length: 31 }, (_, i) => ({ type: 'function', function: { name: 'tool_' + i, description: 'x'.repeat(200), parameters: {} } }));
+const manyBridge = toolBridgePrompt(many, 800);
+ok(manyBridge.length <= 820, '31 工具总量受控');
+ok(manyBridge.includes('tool_calls'), '31 工具仍保留尾部指令');
+ok(manyBridge.includes('未列出'), '被丢弃工具有明确提示');
+const details = toolBridgePrompt(many, 800, { details: true });
+ok(details.total === 31 && details.bridged < 31 && details.dropped > 0, '工具桥 details 计数正确');
 
 const parsed = parseToolCalls('好的\n```json\n{"tool_calls":[{"name":"read_file","arguments":{"path":"a.txt"}}]}\n```');
 eq(parsed.calls.length, 1, '解析一个工具调用');
@@ -98,7 +106,7 @@ ok(validateJsonSchema({ name: 'a', age: 2 }, schema).ok, 'schema 通过');
 ok(!validateJsonSchema({ age: 2 }, schema).ok, 'schema 缺字段');
 ok(!validateJsonSchema({ name: 'a', age: 2.5 }, schema).ok, 'schema 类型错误');
 const unsupported = validateJsonSchema({ a: true }, { oneOf: [{ type: 'string' }, { type: 'number' }] });
-eq(unsupported.ok, true, 'oneOf 不误判类型');
+eq(unsupported.ok, false, 'oneOf 未实现时不静默通过');
 eq(unsupported.supported, false, 'oneOf 标注未实现');
 ok(unsupported.errors.join('').includes('oneOf'), 'oneOf 错误说明');
 eq(validateJsonSchema({ a: 1 }, { $ref: '#/x' }).supported, false, '$ref 标注未实现');

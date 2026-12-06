@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { DATA_DIR } from './settings.mjs';
+import { DATA_DIR, writeJsonAtomicSync } from './settings.mjs';
 
 const CACHE_FILE = path.join(DATA_DIR, 'hardware.json');
 const SIX_HOURS = 6 * 60 * 60 * 1000;
@@ -297,7 +297,7 @@ export async function detect({ force = false, modelsDir } = {}) {
   memo = hw;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(hw, null, 2), 'utf8');
+    writeJsonAtomicSync(CACHE_FILE, hw);
   } catch {
     /* cache is best-effort */
   }

@@ -14,6 +14,7 @@ import { snapshot, mediaSnapshot, action, boot, VERSION, setContext, setHostCont
 import { stopGateway } from './gateway.mjs';
 import { stopApiService } from './api-service.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
+import { audioOutputPath } from './audio.mjs';
 import { mediaOutputPath, mediaOutputMime, generateMedia } from './media-engine.mjs';
 
 export const name = 'dsh-plugin-local-llm';
@@ -140,35 +141,160 @@ function serverLine(s) {
   return '未启动';
 }
 
+function labTool() {
+  return defineTool({
+    name: 'local_llm_lab',
+    description: '本地模型高级工具箱：测速、电脑体检、实测卡、电费换算、文档资料库、模型压缩、请求重放、作品管理、诊断包、音频转文字与朗读。所有结果都来自真实运行。',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['bench', 'bench_compare', 'health', 'card', 'cost', 'rag_status', 'rag_build', 'rag_query', 'quantize_start', 'quantize_status', 'quantize_cancel', 'gguf_status', 'gguf_split', 'gguf_merge', 'gguf_cancel', 'replay_list', 'replay_run', 'diagnostics', 'gallery', 'audio_status', 'audio_transcribe', 'audio_tts', 'model_health'],
+        description: 'bench=测速；health=电脑体检；card=实测卡；cost=电费换算；rag_build/rag_query/rag_status=文档资料库；quantize_start/status/cancel=压缩模型；gguf_split/merge=大文件拆分与合并；replay_list/replay_run=重放请求；diagnostics=诊断包；gallery=作品列表；audio_transcribe/audio_tts=音频；model_health=模型体检',
+      },
+      dir: { type: 'string', description: '文档资料库的文件夹路径' },
+      query: { type: 'string', description: '在资料库里搜索的问题' },
+      input: { type: 'string', description: '要压缩或拆分的模型文件' },
+      output: { type: 'string', description: '输出文件或分片前缀路径' },
+      max_size: { type: 'string', description: '拆分后每个文件的大小，如 4G / 2048M' },
+      type: { type: 'string', description: '压缩档位 Q4_K_M/Q5_K_M/Q8_0' },
+      id: { type: 'string', description: '重放记录 id' },
+      name: { type: 'string', description: '生成文件名' },
+      file: { type: 'string', description: '音频文件或字幕文件路径' },
+      text: { type: 'string', description: '要朗读的文字' },
+      model_id: { type: 'string', description: '模型 id（model_health）' },
+      model_ids: { type: 'array', items: { type: 'string' }, description: '要对比的多个模型 id' },
+      max_tokens: { type: 'number', description: '测速时最多输出多少 token' },
+      confirm: { type: 'boolean', description: '压缩等写操作必须由用户确认后传 true（Agent 不能自动确认）' },
+    },
+    output: outputDef(),
+    async execute(args) {
+      const a = String(args.action || '');
+      if (a === 'bench') {
+        const r = await action({ action: 'benchRun', maxTokens: args.max_tokens || 256 });
+        return out(`跑分完成：${r.bench.avgTokensPerSec} tok/s · 成功 ${r.bench.ok}/${r.bench.prompts} · 总 ${r.bench.totalMs}ms`, r.bench);
+      }
+      if (a === 'bench_compare') {
+        const r = await action({ action: 'benchCompare', modelIds: args.model_ids || [], maxTokens: args.max_tokens || 128 });
+        return out('对比完成，最佳：' + (r.compare.best || '无'), r.compare);
+      }
+      if (a === 'health') {
+        const r = await action({ action: 'healthReport' });
+        return out('体检：' + r.report.conclusion, r.report);
+      }
+      if (a === 'card') {
+        const r = await action({ action: 'cardCreate', maxTokens: args.max_tokens || 256 });
+        return out('实测卡已生成：' + r.card.file, { card: r.card.name, file: r.card.file, bench: r.bench });
+      }
+      if (a === 'cost') {
+        const r = await action({ action: 'costEstimate' });
+        return out(`本地 ${r.cost.localCost} 元 vs 云 ${r.cost.cloudCost} 元（${r.cost.hours}h）`, r.cost);
+      }
+      if (a === 'rag_status') return out(JSON.stringify((await action({ action: 'labStatus' })).lab.rag), {});
+      if (a === 'rag_build') {
+        const r = await action({ action: 'ragBuild', dir: args.dir });
+        return out(`RAG 索引完成：${r.rag.files} 文件 / ${r.rag.chunks} 片段`, r.rag);
+      }
+      if (a === 'rag_query') {
+        const r = await action({ action: 'ragQuery', query: args.query });
+        return out('命中 ' + r.hits.length + ' 段\n' + r.hits.map((x) => `${x.file}:${x.line} ${x.preview}`).join('\n'), { hits: r.hits });
+      }
+      if (a === 'quantize_start') {
+        if (args.confirm !== true) {
+          return out('量化会写入磁盘并可能覆盖同名输出。请让用户在「本地模型」面板确认后再执行；Agent 不能自动代替确认。', { needsConfirm: true });
+        }
+        const r = await action({ action: 'quantizeStart', input: args.input, type: args.type || 'Q4_K_M' });
+        return out('量化已开始：' + r.quantize.input + ' → ' + r.quantize.output, r.quantize);
+      }
+      if (a === 'quantize_status') {
+        const r = await action({ action: 'quantizeStatus' });
+        return out('量化状态：' + (r.quantize.job ? r.quantize.job.status + ' ' + (r.quantize.job.lastLine || '') : '空闲'), r.quantize);
+      }
+      if (a === 'gguf_status') {
+        const r = await action({ action: 'ggufStatus' });
+        return out('GGUF 工具：' + (r.gguf.available ? '可用' : '不可用') + ' · ' + (r.gguf.job ? r.gguf.job.status : '空闲'), r.gguf);
+      }
+      if (a === 'gguf_split' || a === 'gguf_merge') {
+        if (args.confirm !== true) {
+          return out('分片/合并会写入磁盘。请让用户在面板确认后再执行；Agent 不能自动代替确认。', { needsConfirm: true });
+        }
+        const r = await action({ action: a === 'gguf_split' ? 'ggufSplit' : 'ggufMerge', input: args.input, output: args.output, maxSize: args.max_size });
+        return out('GGUF 任务已开始：' + r.gguf.mode + ' · ' + r.gguf.id, r.gguf);
+      }
+      if (a === 'gguf_cancel') {
+        const r = await action({ action: 'ggufCancel' });
+        return out('已请求取消 GGUF 任务', r.gguf);
+      }
+      if (a === 'quantize_cancel') {
+        const r = await action({ action: 'quantizeCancel' });
+        return out('已请求取消量化', r.quantize);
+      }
+      if (a === 'replay_list') {
+        const r = await action({ action: 'replayList' });
+        return out('最近重放记录 ' + r.replay.length + ' 条', { replay: r.replay });
+      }
+      if (a === 'replay_run') {
+        const r = await action({ action: 'replayRun', id: args.id });
+        return out(`重放 HTTP ${r.replay.result.status} · ${r.replay.result.elapsedMs}ms`, r.replay);
+      }
+      if (a === 'diagnostics') {
+        const r = await action({ action: 'diagnostics' });
+        return out(r.ok ? '诊断包：' + r.zip : '诊断包失败：' + (r.error || ''), r);
+      }
+      if (a === 'gallery') {
+        const r = await action({ action: 'mediaGallery' });
+        return out('生成画廊 ' + r.gallery.length + ' 项', { gallery: r.gallery.slice(0, 20) });
+      }
+      if (a === 'audio_status') {
+        const r = await action({ action: 'audioStatus' });
+        return out('whisper ' + (r.audio.whisper.available ? '就绪' : '未找到') + ' / piper ' + (r.audio.piper.available ? '就绪' : '未找到'), r.audio);
+      }
+      if (a === 'audio_transcribe') {
+        const r = await action({ action: 'audioTranscribe', file: args.file });
+        return out((r.transcript.text || '').slice(0, 800) || '转写完成', r.transcript);
+      }
+      if (a === 'audio_tts') {
+        const r = await action({ action: 'audioTts', text: args.text });
+        return out('TTS：' + r.tts.file, r.tts);
+      }
+      if (a === 'model_health') {
+        const r = await action({ action: 'modelHealth', modelId: args.model_id });
+        return out(`模型体检：${r.health.name} · ${r.health.gguf ? 'GGUF 正常' : '文件头异常'} · ctx ${r.health.contextLength}${r.health.warnings.length ? ' · ' + r.health.warnings.join('；') : ''}`, r.health);
+      }
+      return out('未知 action：' + a);
+    },
+  });
+}
+
 function localLlmTool() {
   return defineTool({
     name: 'local_llm',
     description:
-      '管理本机 llama.cpp 本地大模型：检测硬件、按显存/内存推荐 GGUF 量化档，从 hf-mirror/魔搭/HF 官方下载，导入本地 GGUF 文件或文件夹，启停 llama-server，把本地模型自动接入 Harness 官方模型下拉，并可直接用本地模型对话；也能用插件自带引擎生图/生视频。action=status/recommend/list/download/import/start/stop/restart/chat/media_image/media_video/refresh/harness/default/gateway/runtime。',
+      '把 AI 装进自己的电脑：检测电脑配置并推荐合适的模型，下载或导入模型，启动本地服务，自动加入 Harness 模型列表，直接离线对话；也能在本机生成图片和视频。action=status/recommend/list/download/import/start/stop/restart/chat/media_image/media_video/refresh/harness/default/gateway/runtime。',
     parameters: {
       action: {
         type: 'string',
         enum: ['status', 'recommend', 'list', 'download', 'import', 'start', 'stop', 'restart', 'chat', 'media_image', 'media_video', 'refresh', 'harness', 'default', 'gateway', 'runtime', 'remove'],
         required: true,
-        description: 'status=现状；recommend=推荐；list=模型目录；download=下载；import=导入本地文件/文件夹；start/stop/restart=启停；chat=本地对话；media_image/media_video=用插件自带引擎生图/生视频；refresh=在线更新模型库；harness=同步到官方模型下拉；default=设为默认模型；gateway=重启本地网关；runtime=下载 llama.cpp 运行时；remove=删除模型',
+        description: 'status=查看现状；recommend=推荐模型；list=模型列表；download=下载；import=导入已有模型文件；start/stop/restart=启动/停止/重启；chat=本地对话；media_image/media_video=生成图片/视频；refresh=检查新模型；harness=加入 Harness 模型列表；default=设为默认；gateway=重启内部连接；runtime=准备运行引擎；remove=删除模型',
       },
-      family_id: { type: 'string', description: '模型 id，如 qwen3.5-9b / qwen3.5-27b / deepseek-v4-pro' },
-      quant_id: { type: 'string', description: '量化档 id，如 UD-IQ3_XXS / Q4_K_M' },
-      model_id: { type: 'string', description: '已下载/导入模型的 stable id，可在 list 或 status 结果里看到' },
-      path: { type: 'string', description: 'import 时的本地 .gguf 文件或文件夹绝对路径；start 时也可直接指定' },
-      prompt: { type: 'string', description: 'chat 时的用户输入；media_image/media_video 时的画面描述' },
-      width: { type: 'number', description: 'media 生成宽度，默认图片 512 / 视频 384' },
-      height: { type: 'number', description: 'media 生成高度，默认图片 512 / 视频 384' },
-      steps: { type: 'number', description: 'media 采样步数，默认图片 4 / 视频 12' },
-      frames: { type: 'number', description: 'media_video 帧数，默认 16' },
-      system: { type: 'string', description: 'chat 时的系统提示，可选' },
-      max_tokens: { type: 'number', description: 'chat 最大输出 token，默认 512' },
+      family_id: { type: 'string', description: '模型系列 id，如 qwen3.5-9b / qwen3.5-27b / deepseek-v4-pro' },
+      quant_id: { type: 'string', description: '压缩档 id，如 UD-IQ3_XXS / Q4_K_M' },
+      model_id: { type: 'string', description: '已下载或导入模型的 id，可在 list 或 status 结果里看到' },
+      path: { type: 'string', description: 'import 时的模型文件或文件夹完整路径；start 时也可直接指定' },
+      prompt: { type: 'string', description: 'chat 时的输入；生成图片/视频时的画面描述' },
+      width: { type: 'number', description: '生成宽度，默认图片 512 / 视频 384' },
+      height: { type: 'number', description: '生成高度，默认图片 512 / 视频 384' },
+      steps: { type: 'number', description: '生成精细度，默认图片 4 / 视频 12' },
+      frames: { type: 'number', description: '视频帧数，默认 16' },
+      system: { type: 'string', description: '对话时的系统提示，可选' },
+      max_tokens: { type: 'number', description: '对话最多输出多少 token，默认 512' },
       source: { type: 'string', enum: ['auto', 'hf-mirror', 'hf', 'modelscope'], description: '下载源，默认按设置' },
-      dir: { type: 'string', description: 'download 时自定义下载目录；省略用模型目录' },
-      effort: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: '思考强度；default 时用设置里的默认' },
-      set_default: { type: 'boolean', description: 'start/default 时是否设为 Harness 默认模型' },
-      backend: { type: 'string', enum: ['auto', 'cpu', 'cuda', 'vulkan'], description: 'runtime 下载后端' },
-      delete_files: { type: 'boolean', description: 'remove 导入模型时是否同时删除原文件（仅受管目录内生效）' },
+      dir: { type: 'string', description: 'download 时自定义保存位置；省略则用默认模型文件夹' },
+      effort: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: '思考档位；default 时用设置里的默认' },
+      set_default: { type: 'boolean', description: 'start/default 时是否同时设为 Harness 默认模型' },
+      backend: { type: 'string', enum: ['auto', 'cpu', 'cuda', 'vulkan'], description: '运行引擎使用 CPU 还是显卡' },
+      delete_files: { type: 'boolean', description: 'remove 导入模型时是否同时删除原文件（仅在受管目录内生效）' },
     },
     output: outputDef(),
     async execute(args) {
@@ -176,7 +302,7 @@ function localLlmTool() {
       if (a === 'status') {
         const s = await snapshot();
         return out(
-          `本机：${hwLine(s.hardware)}\n本地服务：${serverLine(s)}；llama.cpp：${s.runtime.installed ? s.runtime.version || s.runtime.exe : '未安装'}；已下载/导入 ${s.modelCount} 个模型；网关：${s.gateway.running ? s.gateway.baseURL : '未启动'}；Harness：${s.harness.configured ? '已接入 ' + s.harness.modelCount + ' 个模型' : '未接入'}。`,
+          `本机：${hwLine(s.hardware)}\n本地服务：${serverLine(s)}；llama.cpp：${s.runtime.installed ? s.runtime.version || s.runtime.exe : '未安装'}${s.runtime.disk?.installed ? '；diskinfer：' + (s.runtime.disk.version || s.runtime.disk.exe) : ''}；已下载/导入 ${s.modelCount} 个模型；网关：${s.gateway.running ? s.gateway.baseURL : '未启动'}；Harness：${s.harness.configured ? '已接入 ' + s.harness.modelCount + ' 个模型' : '未接入'}。`,
           {
             hardware: s.hardware,
             runtime: s.runtime,
@@ -235,7 +361,7 @@ function localLlmTool() {
         const st = r.server;
         if (st.status === 'error') return out(`启动失败：${st.error}\n最近日志：${(st.logTail || []).slice(-6).join(' | ')}`, { server: st });
         return out(
-          `llama.cpp 已启动：${st.modelName} · ${st.apiBase}（端口 ${st.port}，ctx ${st.ctx}，ngl ${st.ngl}，线程 ${st.threads}）。${r.harness.configured ? '已接入 Harness 模型下拉。' : '网关已就绪，稍后自动接入 Harness。'}`,
+          `${st.engineLabel || 'llama.cpp'} 已启动：${st.modelName} · ${st.apiBase}（端口 ${st.port}，ctx ${st.ctx}，ngl ${st.ngl}，线程 ${st.threads}）。${r.harness.configured ? '已接入 Harness 模型下拉。' : '网关已就绪，稍后自动接入 Harness。'}`,
           { server: st, harness: r.harness },
         );
       }
@@ -357,6 +483,14 @@ export function apply(ctx, config = {}) {
     } catch {
       /* older hosts */
     }
+    const lab = labTool();
+    const disposeLab = ctx.tools.register(lab);
+    bootLines.push('tool=local_llm_lab registered');
+    try {
+      ctx.effect(() => disposeLab, 'local-llm: lab tool');
+    } catch {
+      /* older hosts */
+    }
   } catch (e) {
     bootLines.push('tool registration failed: ' + e.message);
     console.warn('[local-llm] 工具注册失败：' + e.message);
@@ -388,7 +522,7 @@ export function apply(ctx, config = {}) {
   setTimeout(() => {
     try {
       const cfg = loadConfig();
-      if (cfg.catalogAutoUpdate === false) return;
+      if (cfg.catalogAutoUpdate === false || cfg.supply?.offlineOnly === true || cfg.lab?.degradation === 'offline') return;
       discoverCatalog().then((r) => {
         if (!r.skipped) console.log('[local-llm] 模型库自动检查：新增 ' + r.added.length + ' 个家族');
       }).catch((e) => console.warn('[local-llm] 模型库自动检查失败：' + e.message));
@@ -454,6 +588,86 @@ export function apply(ctx, config = {}) {
       } catch {
         /* ignore */
       }
+      const disposeAudio = webCtx.webServer.register({
+        kind: 'exact',
+        path: '/api/local-llm/audio-file',
+        handler: async (req, res) => {
+          try {
+            const u = new URL(req.url || '/', 'http://127.0.0.1');
+            const p = audioOutputPath(u.searchParams.get('name') || '');
+            if (!p) {
+              res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+              return res.end('not found');
+            }
+            const stat = fs.statSync(p);
+            res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': stat.size, 'accept-ranges': 'bytes' });
+            return fs.createReadStream(p).pipe(res);
+          } catch (e) {
+            res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+            return res.end('error: ' + e.message);
+          }
+        },
+      });
+      try { ctx.effect(() => disposeAudio, 'local-llm: audio-file'); } catch { /* ignore */ }
+      const disposeFile = webCtx.webServer.register({
+        kind: 'exact',
+        path: '/api/local-llm/file',
+        handler: async (req, res) => {
+          try {
+            const u = new URL(req.url || '/', 'http://127.0.0.1');
+            const wanted = String(u.searchParams.get('path') || '');
+            const p = path.resolve(wanted);
+            if (!p.startsWith(path.resolve(DATA_DIR))) {
+              res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+              return res.end('forbidden');
+            }
+            const st = fs.statSync(p);
+            if (!st.isFile() || st.size > 8 * 1024 * 1024) {
+              res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+              return res.end('not found');
+            }
+            const ext = path.extname(p).toLowerCase();
+            const type = ext === '.svg' ? 'image/svg+xml' : ext === '.png' ? 'image/png' : ext === '.json' ? 'application/json' : 'text/plain';
+            res.writeHead(200, { 'content-type': type + '; charset=utf-8', 'cache-control': 'no-store' });
+            return fs.createReadStream(p).pipe(res);
+          } catch (e) {
+            res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+            return res.end('error: ' + e.message);
+          }
+        },
+      });
+      try {
+        ctx.effect(() => disposeFile, 'local-llm: file');
+      } catch {
+        /* ignore */
+      }
+      const disposeWriteStatus = webCtx.webServer.register({
+        kind: 'exact',
+        path: '/api/local-llm/write-status',
+        handler: async (req, res) => {
+          const send = (code, obj) => {
+            res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(JSON.stringify(obj));
+          };
+          try {
+            const cfg = loadConfig();
+            const port = Number(cfg.gateway?.port) || 18081;
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 1500);
+            const r = await fetch('http://127.0.0.1:' + port + '/write-status', { signal: ctrl.signal });
+            clearTimeout(timer);
+            if (!r.ok) return send(200, { ok: false, active: false, status: 'offline' });
+            return send(200, await r.json());
+          } catch {
+            return send(200, { ok: false, active: false, status: 'offline' });
+          }
+        },
+      });
+      try {
+        ctx.effect(() => disposeWriteStatus, 'local-llm: write-status');
+      } catch {
+        /* ignore */
+      }
       const disposeCfg = webCtx.webServer.register({
         kind: 'exact',
         path: '/api/local-llm/config',
@@ -469,6 +683,8 @@ export function apply(ctx, config = {}) {
               // 对话里的媒体状态卡只需要 engine/job，不必每次扫描全部模型和硬件；
               // 轻量通道让 1.5 秒轮询几乎不占 CPU，也避免设置页跟着卡顿。
               if (scope === 'media') return send(200, mediaSnapshot());
+              // P2-27：12 秒轮询只取 server/gateway/budget 等运行态，不再重扫模型、硬件、画廊、基准。
+              if (scope === 'light') return send(200, await snapshot({ scope: 'light' }));
               const s = await snapshot();
               return send(200, s);
             }

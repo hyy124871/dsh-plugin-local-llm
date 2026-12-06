@@ -9,8 +9,23 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DATA_DIR, ensureDir, logDir, patchConfig } from './settings.mjs';
+import { DATA_DIR, ensureDir, logDir, patchConfig, writeJsonAtomicSync, loadConfig } from './settings.mjs';
 import { detect as detectHardware, powershellExe } from './hardware.mjs';
+import { effectiveCapabilities } from './capabilities.mjs';
+import { probeLlamaServer } from './probe.mjs';
+import {
+  detectDiskinfer,
+  normalizeEngine,
+  buildDiskArgs,
+  diskArenaMiB,
+  diskContextCap,
+  findPleShards,
+  probeDiskinfer,
+  diskReady,
+  describeDiskArgs,
+  DISKINFER_VERSION,
+} from './diskinfer.mjs';
+import { resolveContextView } from './context.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_ROOT = path.join(DATA_DIR, 'runtime');
@@ -21,6 +36,7 @@ const BUNDLED_RUNTIME_DIR = path.join(
   'runtime',
   process.platform === 'win32' ? 'win-cpu' : process.platform === 'darwin' ? 'macos' : 'linux',
 );
+const BUNDLED_VULKAN_DIR = path.join(PLUGIN_ROOT, 'assets', 'runtime', 'win-vulkan');
 const BUNDLED_RUNTIME_VERSION = 'b12606';
 const RELEASE_API = 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1';
 // GitHub 的 release 资产在部分网络会直连超时，按顺序回退到两个可用加速前缀。
@@ -46,9 +62,77 @@ const SERVER_FILE = path.join(DATA_DIR, 'server.json');
 const HOT_MAX_GB = 4;
 let hotServer = null;
 let hotProc = null;
+// N1：除主热备外，最多再留 2 个同量级小模型；用数组保存，第三个模型启动时按 LRU 回收。
+const extraHot = [];
+let hotCapCache = { at: 0, value: 1 };
+
+function hotPoolCap() {
+  // 配置读取有文件 IO，不能每次热池判断都读一遍；2 秒内复用同一个值。
+  if (Date.now() - hotCapCache.at < 2000) return hotCapCache.value;
+  try {
+    const value = Math.max(1, Math.min(3, Number(loadConfig().lab?.hotPoolSize) || 1));
+    hotCapCache = { at: Date.now(), value };
+    return value;
+  } catch {
+    return hotCapCache.value || 1;
+  }
+}
+
+function hotStateGB(state) {
+  return Number(state?.tierPlan?.modelGB || 0) + Number(state?.tierPlan?.kvGB || 0);
+}
+
+function hotPoolBudgetGB() {
+  // P1：热池不能只看“最多几个”，还要给整机内存留 40% 余量。
+  const total = Number(os.totalmem()) / 1073741824;
+  return Math.max(2, Math.min(24, total * 0.6));
+}
+
+function hotPoolUsageGB(extraState) {
+  const list = [hotServer, ...extraHot.map((x) => x.state), extraState].filter(Boolean);
+  return list.reduce((s, x) => s + hotStateGB(x), 0);
+}
+
+function trimHotPool() {
+  while (hotServer && hotPoolUsageGB() > hotPoolBudgetGB()) {
+    void retireHot().catch(() => {});
+    break;
+  }
+  while (extraHot.length && hotPoolUsageGB() > hotPoolBudgetGB()) {
+    const old = extraHot.pop();
+    if (old?.state?.pid) void retirePid(old.state.pid, old.state.port).catch(() => {});
+  }
+  while (extraHot.length > Math.max(0, hotPoolCap() - 1)) {
+    const old = extraHot.pop();
+    if (old?.state?.pid) void retirePid(old.state.pid, old.state.port).catch(() => {});
+  }
+}
+
+function pushExtraHot(state, child) {
+  if (!state || !state.pid) return;
+  const cap = hotPoolCap() - 1;
+  if (cap <= 0) {
+    void retirePid(state.pid, state.port).catch(() => {});
+    return;
+  }
+  if (hotPoolUsageGB(state) > hotPoolBudgetGB()) {
+    void retirePid(state.pid, state.port).catch(() => {});
+    return;
+  }
+  extraHot.unshift({ state, proc: child });
+  trimHotPool();
+}
+
+async function retireExtra(index) {
+  const hit = extraHot.splice(index, 1)[0];
+  if (hit?.state?.pid) await retirePid(hit.state.pid, hit.state.port).catch(() => {});
+}
 
 function hotKeepable(state) {
   if (!state || !state.pid || state.status !== 'running' || !state.tierPlan) return false;
+  // diskinfer 进程本身只驻留 arena，但切换时保留它没有意义：下一次请求仍要读盘，
+  // 而且它的模型路径/参数与 llama-server 不同，不能混用热备。
+  if (state.engine === 'diskinfer') return false;
   const modelGB = Number(state.tierPlan?.modelGB || 0);
   const kvGB = Number(state.tierPlan?.kvGB || 0);
   // 不能只看模型文件大小：Spark 1M 的 KV 就有 3.9GB，热备会吃掉 5GB 以上内存。
@@ -113,21 +197,52 @@ function estimateBlocks(paramsB) {
 }
 
 /** 只读 GGUF 头部的 metadata，拿 block_count / kv 头数，用于自动算 GPU 层数。 */
+function findGgufChatTemplate(buf) {
+  // 完整元数据遍历会被超大 tokenizer 数组挡住；chat_template 是普通字符串键，
+  // 直接在头部 32MB 里定位键名，避免为了一个模板解析整棵 metadata 树。
+  const key = Buffer.from('tokenizer.chat_template');
+  const at = buf.indexOf(key);
+  if (at < 0) return '';
+  let off = at + key.length;
+  if (off + 12 > buf.length) return '';
+  const type = buf.readUInt32LE(off);
+  off += 4;
+  if (type !== 8) return '';
+  const n = Number(buf.readBigUInt64LE(off));
+  off += 8;
+  if (!n || n > 16 * 1024 * 1024 || off + n > buf.length) return '';
+  return buf.toString('utf8', off, off + n);
+}
+
+const GGUF_FILE_TYPES = {
+  0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 4: 'Q5_0', 5: 'Q5_1', 6: 'Q8_0',
+  7: 'Q2_K', 8: 'Q3_K_S', 9: 'Q3_K_M', 10: 'Q3_K_L',
+  11: 'Q4_K_S', 12: 'Q4_K_M', 13: 'Q5_K_S', 14: 'Q5_K_M', 15: 'Q6_K',
+  16: 'IQ2_XXS', 17: 'IQ2_XS', 18: 'IQ2_S', 19: 'IQ3_XXS', 20: 'IQ3_S',
+  21: 'IQ1_S', 22: 'IQ4_NL', 23: 'IQ3_M', 24: 'IQ2_M', 25: 'IQ4_XS',
+  26: 'IQ1_M', 27: 'BF16', 28: 'Q4_0_4_4', 29: 'Q4_0_4_8', 30: 'Q4_0_8_8',
+  31: 'TQ1_0', 32: 'TQ2_0',
+};
+
 function readGgufMetaUncached(file) {
   const out = {
-    ok: false, arch: '', blockCount: 0, headCount: 0, headCountKv: 0,
+    ok: false, arch: '', name: '', blockCount: 0, headCount: 0, headCountKv: 0,
     embeddingLength: 0, contextLength: 0, keyLength: 0, valueLength: 0,
     fullAttentionInterval: 0, slidingWindow: 0, slidingWindowPattern: null,
+    chatTemplate: '', fileType: 0, fileTypeName: '',
   };
   let fd = null;
   try {
     const size = fs.statSync(file).size;
-    const len = Math.min(size, 8 * 1024 * 1024);
+    // 只读文件头 4MB：GGUF 元数据（含 chat template）几乎都在这段内，
+    // 旧逻辑每次分配 32MB 只为解析几百 KB 的键值，冷启动内存峰值无谓翻倍。
+    const len = Math.min(size, 4 * 1024 * 1024);
     fd = fs.openSync(file, 'r');
     const buf = Buffer.alloc(Number(len));
     fs.readSync(fd, buf, 0, Number(len), 0);
     fs.closeSync(fd);
     fd = null;
+    out.chatTemplate = findGgufChatTemplate(buf);
     let off = 0;
     const need = (n) => { if (off + n > buf.length) throw new Error('gguf metadata overflow'); };
     const u32 = () => { need(4); const v = buf.readUInt32LE(off); off += 4; return v; };
@@ -170,6 +285,8 @@ function readGgufMetaUncached(file) {
       if (type === 8) {
         const value = readStr();
         if (key === 'general.architecture') out.arch = value;
+        else if (key === 'general.name') out.name = value;
+        else if (key === 'tokenizer.chat_template' && value.length <= 16 * 1024 * 1024) out.chatTemplate = value;
       } else if (type === 9) {
         const et = u32();
         const n = u64();
@@ -192,6 +309,10 @@ function readGgufMetaUncached(file) {
         else if (/\.attention\.value_length$/.test(key)) out.valueLength = Number(value) || 0;
         else if (/\.attention\.sliding_window$/.test(key)) out.slidingWindow = Number(value) || 0;
         else if (/\.full_attention_interval$/.test(key)) out.fullAttentionInterval = Number(value) || 0;
+        else if (key === 'general.file_type') {
+          out.fileType = Number(value) || 0;
+          out.fileTypeName = GGUF_FILE_TYPES[out.fileType] || '';
+        }
       }
     }
     out.ok = out.blockCount > 0;
@@ -205,7 +326,7 @@ function readGgufMetaUncached(file) {
   }
 }
 
-function readGgufMeta(file) {
+export function readGgufMeta(file) {
   try {
     const stat = fs.statSync(file);
     const key = path.resolve(file) + ':' + stat.size + ':' + stat.mtimeMs;
@@ -227,6 +348,17 @@ function readGgufMeta(file) {
 /** 给面板/服务层用的模型元数据。 */
 export function readModelMeta(file) {
   return readGgufMeta(file);
+}
+
+/**
+ * GGUF chat template 只能说明模板“怎么渲染”，不能替代服务端的工具调用能力。
+ * R1-Distill 的模板会渲染 assistant.tool_calls，但没有 `tools` 变量，
+ * llama.cpp 的 /props 也会给出 supports_tools=false；这里按同一口径判断。
+ */
+export function templateSupportsTools(template) {
+  const text = String(template || '');
+  if (!text) return null;
+  return /\btools\b/.test(text);
 }
 
 /** 模型 GGUF 自己声明的最大上下文（Qwen3.5 为 262144）。 */
@@ -335,6 +467,9 @@ export async function computeTierPlan(cfg, model, ctx = cfg.runtime.ctx || 4096)
       // 2GB 级弱显存放不下完整权重时，部分 offload 的 PCIe 往返开销会拖慢 2B 以下小模型；
       // 这种情况仍走 CPU，避免“看起来用了 GPU 反而更慢”。
       if (modelGB <= 2.5 && vramGB <= 4 && ngl < blocks) ngl = 0;
+      // 2GB MX250 上 14B Q4 的 8 层 offload 实测连 795MB 的 Vulkan buffer 都分配失败，
+      // 会在启动时反复 OOM。弱显存 + 大模型直接整机 CPU，先保证能稳定加载。
+      if (vramGB <= 3 && modelGB >= 4 && ngl < blocks) ngl = 0;
     }
   }
   const gpuGB = Math.round(ngl * layerGB * 10) / 10;
@@ -421,7 +556,7 @@ export async function recommendedContext(cfg, model) {
 export function runtimeVersion(exe) {  try {
     const r = spawnSync(exe, ['--version'], { timeout: 12000, encoding: 'utf8', windowsHide: true });
     const text = String(r.stdout || '') + ' ' + String(r.stderr || '');
-    const m = text.match(/b(\d{4,})/);
+    const m = text.match(/(?:build\s*|b)(\d{4,})/i);
     if (m) return 'b' + m[1];
     const line = text.split(/\r?\n/).map((s) => s.trim()).find((s) => /version/i.test(s));
     return line ? line.slice(0, 60) : '';
@@ -430,8 +565,41 @@ export function runtimeVersion(exe) {  try {
   }
 }
 
+/** 同步读硬件缓存，决定内置 Vulkan 是否值得启用；没有缓存时做一次 CIM 探测。 */
+let vulkanProbeCache = null;
+function hardwareCanUseVulkan() {
+  try {
+    const hw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'hardware.json'), 'utf8'));
+    if (hw && hw.ok === false) return false;
+    const vram = Number(hw.vramGB || hw.primaryGpu?.vramGB || 0);
+    if (vram < 2) return false;
+    const gpus = Array.isArray(hw.gpus) ? hw.gpus : (hw.primaryGpu ? [hw.primaryGpu] : []);
+    return gpus.some((gpu) => /nvidia|amd|intel|radeon|geforce/i.test(String(gpu?.vendor || '') + ' ' + String(gpu?.name || '')));
+  } catch {
+    // P2：新用户还没打开设置页时没有 hardware.json，不能因此把独显机器判成 CPU。
+    if (vulkanProbeCache) return vulkanProbeCache.value;
+    if (process.platform !== 'win32') return false;
+    try {
+      const r = spawnSync(powershellExe(), ['-NoProfile', '-Command', 'Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name'], { timeout: 15000, encoding: 'utf8', windowsHide: true });
+      const names = String(r.stdout || '');
+      const value = /nvidia|amd|radeon|intel|geforce/i.test(names);
+      vulkanProbeCache = { value };
+      return value;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function isBundledRuntimeDir(dir) {
+  return dir === BUNDLED_RUNTIME_DIR || dir === BUNDLED_VULKAN_DIR;
+}
+
 export function detectRuntime(cfg = {}, force = false) {
-  const key = String(cfg.runtime?.path || '');
+  // P2：缓存键不能只有 path；切换“优先 GPU / 运行时构建”后必须重新探测。
+  let hwMtime = 0;
+  try { hwMtime = fs.statSync(path.join(DATA_DIR, 'hardware.json')).mtimeMs; } catch { /* ignore */ }
+  const key = [cfg.runtime?.path || '', cfg.runtime?.preferGpu !== false ? 'gpu' : 'cpu', cfg.runtime?.build || '', hwMtime].join('|');
   if (!force && runtimeDetectCache.info && Date.now() - runtimeDetectCache.at < 10 * 60 * 1000 && runtimeDetectCache.path === key) {
     return runtimeDetectCache.info;
   }
@@ -443,6 +611,12 @@ export function detectRuntime(cfg = {}, force = false) {
   const dataExe = findExeIn(RUNTIME_DIR, 4);
   const dataIsGpu = Boolean(dataExe && /cuda|vulkan/i.test(dataExe));
   if (dataIsGpu) candidates.push(dataExe);
+  // 发布包内置 CPU / Vulkan 两套 b12606：有可用显卡缓存时优先 Vulkan，
+  // 没有缓存或显存 < 2GB 时保守用 CPU，避免纯 CPU 机器启动失败。
+  const bundledVulkan = findExeIn(BUNDLED_VULKAN_DIR, 4);
+  if (bundledVulkan && hardwareCanUseVulkan() && cfg.runtime?.preferGpu !== false) {
+    candidates.push(bundledVulkan);
+  }
   // 内置 CPU 运行时（b12606）优先于旧版下载的 CPU 包；用户显式路径和 CUDA/Vulkan 仍然优先。
   candidates.push(findExeIn(BUNDLED_RUNTIME_DIR, 4));
   if (dataExe && !dataIsGpu) candidates.push(dataExe);
@@ -466,12 +640,12 @@ export function detectRuntime(cfg = {}, force = false) {
   }
   const dir = path.dirname(exe);
   // 面板每次快照都 spawn 一次 --version 会白等约 0.7s；配置里已有版本时直接用。
-  const version = cfg.runtime?.version || runtimeVersion(exe) || (dir === BUNDLED_RUNTIME_DIR ? BUNDLED_RUNTIME_VERSION : '') || '';
+  const version = cfg.runtime?.version || runtimeVersion(exe) || (isBundledRuntimeDir(dir) ? BUNDLED_RUNTIME_VERSION : '') || '';
   let build = '';
   if (/cuda/i.test(dir)) build = 'cuda';
   else if (/vulkan/i.test(dir)) build = 'vulkan';
   else if (/cpu|avx/i.test(dir)) build = 'cpu';
-  const info = { installed: true, exe, dir, version, build };
+  const info = { installed: true, exe, dir, version, build, bundled: isBundledRuntimeDir(dir) };
   runtimeDetectCache = { at: Date.now(), path: key, info };
   return info;
 }
@@ -717,11 +891,31 @@ export async function warmupServer(port, cfg, timeoutMs = 8000) {
   }
 }
 
+const WARMUP_CACHE = path.join(DATA_DIR, 'warmup-cache.json');
+function warmupKey(cfg) {
+  return String(server.modelPath || '') + '|' + String(server.backend || cfg.runtime?.backend || '') + '|' + String(server.ctx || 0);
+}
 async function warmupOnce(port, cfg) {
   if (!port || warmedPorts.has(port)) return;
+  const key = warmupKey(cfg);
+  try {
+    const c = JSON.parse(fs.readFileSync(WARMUP_CACHE, 'utf8'));
+    if (c && c[key] && Date.now() - Number(c[key].at || 0) < 30 * 60 * 1000) {
+      warmedPorts.add(port);
+      return;
+    }
+  } catch { /* ignore */ }
   warmedPorts.add(port);
   const warm = await warmupServer(port, cfg);
   if (!warm.ok) warmedPorts.delete(port);
+  else {
+    try {
+      let c = {};
+      try { c = JSON.parse(fs.readFileSync(WARMUP_CACHE, 'utf8')) || {}; } catch { /* ignore */ }
+      c[key] = { at: Date.now(), ms: warm.ms || 0 };
+      writeJsonAtomicSync(WARMUP_CACHE, c);
+    } catch { /* ignore */ }
+  }
 }
 
 function pushLog(line) {
@@ -736,7 +930,9 @@ async function waitReady(port, timeoutSec, candidate = server) {
   const deadline = started + timeoutSec * 1000;
   while (Date.now() < deadline) {
     if (candidate.status === 'error' || candidate.status === 'stopped') return false;
-    const h = await health(port, 1800);
+    const h = candidate.engine === 'diskinfer'
+      ? await diskReady(port, 1800)
+      : await health(port, 1800);
     if (h.ok) return true;
     // 前 15 秒用 250ms 快探，模型一就绪就立刻返回；之后退到 1s，避免长时间空转。
     const age = Date.now() - started;
@@ -756,19 +952,59 @@ function physicalThreads() {
  */
 function resolveDraftModel(cfg, model) {
   if (cfg.runtime.speculative === false) return '';
+  // P1：实测结论要参与决策；没有正收益的组合不再自动挂草稿。
+  let rows = [];
+  try {
+    const spec = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'spec-bench.json'), 'utf8'));
+    rows = Array.isArray(spec.rows) ? spec.rows : [];
+  } catch { /* ignore */ }
+  const modelKey = String(model?.modelId || model?.name || path.basename(String(model?.path || ''))).toLowerCase();
+  const specHit = rows.find((r) => {
+    const key = String(r?.key || '').toLowerCase();
+    return key && (key.includes(modelKey) || modelKey.includes(key.split('|')[0]));
+  });
+  if (specHit && specHit.disabled === true) return '';
+  if (specHit && Number.isFinite(Number(specHit.gainPct)) && Number(specHit.gainPct) <= 0) return '';
   const explicit = String(cfg.runtime.draftModel || '').trim();
   if (explicit) {
     try { if (fs.statSync(explicit).isFile()) return explicit; } catch { /* ignore */ }
   }
   const name = path.basename(String(model?.path || '')).toLowerCase();
-  if (!/qwen3\.8-2b/.test(name)) return '';
   const candidates = [
     path.join(String(cfg.modelsDir || ''), 'qwen3.5-0.8b', 'Q4_K_M', 'Qwen3.5-0.8B-Q4_K_M.gguf'),
   ];
   for (const file of candidates) {
     try { if (fs.statSync(file).isFile()) return file; } catch { /* ignore */ }
   }
-  return '';
+  if (cfg.lab?.specAutoPair === false) return '';
+  // N2：同家族自动配对——只接受同系列、体积明显更小的 GGUF，避免词表不兼容。
+  const family = name.match(/^(qwen\d(?:\.\d)?|llama-\d(?:\.\d)?|gemma-\d|deepseek-[a-z0-9]+|glm-\d)/)?.[1] || '';
+  if (!family) return '';
+  const root = String(cfg.modelsDir || '');
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > 3 || found.length > 200) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else if (/\.gguf$/i.test(e.name) && !/mmproj|imatrix|mtp|dspark|projector/i.test(e.name)) {
+        try {
+          const base = e.name.toLowerCase();
+          if (!base.startsWith(family)) continue;
+          const st = fs.statSync(full);
+          found.push({ full, size: st.size });
+        } catch { /* ignore */ }
+      }
+    }
+  };
+  walk(root, 0);
+  const currentSize = Number(model?.bytes) || 0;
+  const pool = found.filter((x) => path.resolve(x.full) !== path.resolve(String(model?.path || '')) && (!currentSize || x.size < currentSize * 0.75));
+  if (!pool.length) return '';
+  pool.sort((a, b) => a.size - b.size);
+  return pool[0].full;
 }
 
 /** 用户在模型菜单里为某个本地模型选定的上下文；未选过返回 0（走自动）。 */
@@ -799,6 +1035,155 @@ function resolveKvCache(cfg, modelPath, ctx, opts = {}) {
   }
 }
 
+/** KV 槽根目录：buildArgs、列表、恢复、清空、LRU 全部共用这一处。 */
+export function kvDirOf(cfg = loadConfig()) {
+  const raw = cfg?.lab?.kvDiskDir;
+  return raw ? path.resolve(String(raw)) : path.join(DATA_DIR, 'kv-cache');
+}
+
+export function kvCapBytes(cfg = loadConfig()) {
+  const gb = Number(cfg?.lab?.kvDiskCapGB);
+  return (Number.isFinite(gb) && gb > 0 ? gb : 2) * 1024 * 1024 * 1024;
+}
+
+function safeKvPart(value) {
+  return String(value || 'model').replace(/[^\w.-]+/g, '_').slice(0, 80) || 'model';
+}
+
+/** 每个模型一个子目录，避免跨模型 restore 到无意义的 KV。 */
+export function kvModelDirOf(cfg, modelId) {
+  return path.join(kvDirOf(cfg), safeKvPart(modelId));
+}
+
+function kvFilesUnder(root) {
+  const out = [];
+  const walk = (dir, model) => {
+    let rows = [];
+    try { rows = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of rows) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { walk(p, model || e.name); continue; }
+      if (!e.isFile() || !/\.(bin|gguf|slot)$/i.test(e.name)) continue;
+      try {
+        const st = fs.statSync(p);
+        out.push({ path: p, name: e.name, model, bytes: st.size, at: st.mtimeMs });
+      } catch { /* ignore */ }
+    }
+  };
+  walk(root, '');
+  return out;
+}
+
+/** KV 磁盘缓存按配置上限（默认 2GB）做 LRU 清理；子目录一起算。 */
+function pruneKvCache(dir) {
+  const cfg = loadConfig();
+  const cap = kvCapBytes(cfg);
+  try {
+    const files = kvFilesUnder(dir).sort((a, b) => b.at - a.at);
+    let total = files.reduce((s, f) => s + f.bytes, 0);
+    for (const f of files) {
+      if (total <= cap) break;
+      try { fs.rmSync(f.path, { force: true }); total -= f.bytes; } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+export function kvSlotsStatus() {
+  const cfg = loadConfig();
+  const dir = kvDirOf(cfg);
+  const cap = kvCapBytes(cfg);
+  const all = kvFilesUnder(dir).sort((a, b) => b.at - a.at);
+  const total = all.reduce((s, f) => s + f.bytes, 0);
+  return {
+    dir,
+    enabled: Boolean(cfg.lab?.kvDisk !== false),
+    files: all.slice(0, 50).map((f) => ({
+      name: f.name,
+      path: f.path,
+      model: f.model || 'legacy',
+      bytes: f.bytes,
+      at: new Date(f.at).toISOString(),
+    })),
+    count: all.length,
+    filesTotal: all.length,
+    hasMore: all.length > 50,
+    totalBytes: total,
+    capBytes: cap,
+    overCap: total > cap,
+  };
+}
+
+export async function restoreKvSlotManual(name, modelId = '') {
+  const cfg = loadConfig();
+  const dir = modelId ? kvModelDirOf(cfg, modelId) : kvDirOf(cfg);
+  const base = path.basename(String(name || ''));
+  if (!/\.(bin|gguf|slot)$/i.test(base)) throw new Error('slot 文件名不合法');
+  const file = path.join(dir, base);
+  if (!fs.existsSync(file)) throw new Error('槽位文件不存在：' + base);
+  const st = serverStatus();
+  if (st.status !== 'running' || !st.port) throw new Error('文本服务没有运行，先启动模型再恢复槽位');
+  const expectModel = String(modelId || st.modelId || '');
+  if (expectModel && st.modelId && expectModel !== st.modelId) throw new Error('槽位不属于当前运行模型');
+  const ok = await restoreKvSlot(st.port, cfg.apiKey, dir, base);
+  return { ok, name: base, port: st.port, modelId: expectModel };
+}
+
+export function clearKvSlots() {
+  const cfg = loadConfig();
+  const dir = kvDirOf(cfg);
+  let removed = 0;
+  for (const f of kvFilesUnder(dir)) {
+    try { fs.rmSync(f.path, { force: true }); removed += 1; } catch { /* ignore */ }
+  }
+  return { ok: true, removed, dir };
+}
+
+async function restoreKvSlot(port, apiKey, dir, preferName = '') {
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { authorization: `Bearer ${apiKey || 'llm-local'}` };
+    const slots = await fetch(base + '/slots', { headers, signal: AbortSignal.timeout(2000) });
+    if (!slots.ok) return false;
+    const list = await slots.json().catch(() => null);
+    if (!Array.isArray(list) || !list.length) return false;
+    const files = fs.readdirSync(dir).filter((n) => /\.(bin|gguf|slot)$/i.test(n))
+      .map((n) => ({ n, at: fs.statSync(path.join(dir, n)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    if (preferName) {
+      const hit = files.find((f) => f.n === preferName);
+      if (hit) files.splice(0, files.length, hit);
+    }
+    if (!files.length) return false;
+    const slotId = Number(list[0]?.id ?? list[0]?.slot_id ?? 0) || 0;
+    const r = await fetch(`${base}/slots/${slotId}?action=restore&filename=${encodeURIComponent(files[0].n)}`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    return Boolean(r.ok);
+  } catch {
+    return false;
+  }
+}
+
+function findMmproj(modelPath, cfg) {
+  if (!modelPath || cfg?.runtime?.mmproj === false) return '';
+  const dir = path.dirname(String(modelPath));
+  // 2.2 起投影文件放 <family>/mmproj.gguf（同家族各量化档共享）；
+  // 旧布局在量化目录内，两个位置都要兼容。
+  for (const root of [dir, path.dirname(dir)]) {
+    const direct = path.join(root, 'mmproj.gguf');
+    try { if (fs.statSync(direct).isFile()) return direct; } catch { /* ignore */ }
+    try {
+      const files = fs.readdirSync(root).filter((n) => /mmproj.*\.gguf$/i.test(n));
+      if (files.length) return path.join(root, files[0]);
+    } catch {
+      /* ignore */
+    }
+  }
+  return '';
+}
+
 function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = threads) {
   const args = [
     '-m', model.path,
@@ -820,6 +1205,12 @@ function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = thread
   else args.push('--flash-attn', 'auto');
   const kv = resolveKvCache(cfg, model.path, opts.ctx, { vramGB: Number(opts.vramGB) || 0, cacheType: opts.cacheType });
   if (kv !== 'f16') args.push('--cache-type-k', kv, '--cache-type-v', kv);
+  // P1：同目录 mmproj.gguf 是视觉投影，只有确认存在才传；文本模型不受影响。
+  const mmproj = findMmproj(model.path, cfg);
+  if (mmproj) {
+    args.push('--mmproj', mmproj);
+    opts._mmproj = mmproj;
+  }
   const batch = Number(cfg.runtime.batch) || 1024;
   const ubatch = Number(cfg.runtime.ubatch) || 512;
   args.push('-b', String(batch), '-ub', String(ubatch));
@@ -834,11 +1225,88 @@ function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = thread
   if (!cfg.runtime.mmap) args.push('--no-mmap');
   if (cfg.runtime.mlock) args.push('--mlock');
   if (cfg.runtime.warmup === false) args.push('--no-warmup');
+  // N3：把空闲 slot 的 KV 前缀落到磁盘；build 12606 支持 --slot-save-path。
+  if (cfg.lab?.kvDisk !== false) {
+    const kvDir = kvModelDirOf(cfg, model.modelId || alias);
+    try {
+      ensureDir(kvDir);
+      args.push('--slot-save-path', kvDir, '--cache-idle-slots');
+      opts._kvDir = kvDir;
+    } catch { /* 目录不可写时不阻断启动 */ }
+  }
   const effort = String(cfg.runtime.reasoningEffort || 'default');
   if (effort !== 'default') args.push('--reasoning-effort', effort);
   if (effort === 'off') args.push('--reasoning', 'off');
-  args.push(...splitArgs(cfg.runtime.extraArgs));
+  args.push(...safeExtraArgs(cfg.runtime.extraArgs));
   return args;
+}
+
+// 用户 extraArgs 只能做“增量调参”，不能覆盖插件自己算好的监听地址、鉴权、模型路径与别名。
+const PROTECTED_ARGS = new Set(['--host', '--port', '--api-key', '-m', '--model', '--path', '--alias', '--model-url', '--chat-template-file']);
+function safeExtraArgs(value) {
+  const tokens = splitArgs(value);
+  const out = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = String(tokens[i] || '');
+    const flag = t.split('=')[0];
+    if (PROTECTED_ARGS.has(flag) || [...PROTECTED_ARGS].some((p) => t.startsWith(p + '='))) {
+      // 带值的写法把紧随其后的值一起丢掉，避免留下裸参数被当成位置参数。
+      if (!t.includes('=') && i + 1 < tokens.length && !String(tokens[i + 1]).startsWith('-')) i += 1;
+      continue;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+/** 服务器日志只保留最近 20 个 / 总计 30MB，避免长期运行堆出几百个文件。 */
+function pruneServerLogs() {
+  try {
+    const dir = logDir();
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const rows = fs.readdirSync(dir)
+      .filter((n) => /^server-.*\.log$/.test(n))
+      .map((n) => {
+        const file = path.join(dir, n);
+        try {
+          const st = fs.statSync(file);
+          return { file, at: st.mtimeMs, size: st.size };
+        } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.at - a.at);
+    let total = 0;
+    const keep = [];
+    for (const row of rows) {
+      if (keep.length < 20 && (row.at >= cutoff || keep.length < 5)) {
+        keep.push(row);
+        total += row.size;
+      } else {
+        try { fs.rmSync(row.file, { force: true }); } catch { /* ignore */ }
+      }
+    }
+    while (total > 30 * 1024 * 1024 && keep.length > 5) {
+      const row = keep.pop();
+      total -= row.size;
+      try { fs.rmSync(row.file, { force: true }); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+function readTail(file, bytes = 16 * 1024) {
+  let fd = null;
+  try {
+    const st = fs.statSync(file);
+    const start = Math.max(0, st.size - bytes);
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(Math.min(bytes, st.size));
+    fs.readSync(fd, buf, 0, buf.length, start);
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    try { if (fd != null) fs.closeSync(fd); } catch { /* ignore */ }
+  }
 }
 
 async function startServerInner(cfg, model, opts = {}) {
@@ -859,6 +1327,38 @@ async function startServerInner(cfg, model, opts = {}) {
   }
   if (!model || !model.path || !fs.existsSync(model.path)) throw new Error('模型文件不存在：' + (model?.path || '(空)'));
 
+  // N1 扩展热池：先查额外槽位；命中就把它升为主槽，当前模型按容量降为热备。
+  const extraIdx = extraHot.findIndex((x) => x?.state?.status === 'running' && model.path && path.resolve(x.state.modelPath || '') === path.resolve(model.path));
+  if (extraIdx >= 0) {
+    const hit = extraHot[extraIdx];
+    const healthy = await health(hit.state.port);
+    if (healthy.ok) {
+      await retireExtra(extraIdx);
+      const incoming = hit.state;
+      const incomingProc = hit.proc;
+      if (previous && previous.pid && previous.pid !== incoming.pid && hotKeepable(previous)) {
+        if (hotServer && hotPoolCap() > 1) pushExtraHot(hotServer, hotProc);
+        hotServer = previous;
+        hotProc = oldProc;
+        trimHotPool();
+      } else if (previous && previous.pid && previous.pid !== incoming.pid) {
+        void retirePid(previous.pid, previous.port).catch(() => {});
+      }
+      server = incoming;
+      proc = incomingProc;
+      try {
+        writeJsonAtomicSync(SERVER_FILE, {
+          pid: server.pid, port: server.port, modelPath: server.modelPath, modelName: server.modelName,
+          modelId: server.modelId, apiKey: cfg.apiKey, startedAt: server.startedAt, exe: server.exe,
+          ctx: server.ctx, ngl: server.ngl, tierPlan: server.tierPlan, threads: server.threads,
+          backend: server.backend, hotPid: hotServer?.pid || null, hotPort: hotServer?.port || null,
+        });
+      } catch { /* ignore */ }
+      return server;
+    }
+    await retireExtra(extraIdx);
+  }
+
   // 热备命中：模型还在另一个端口上运行，健康就直接换回，完全跳过加载。
   if (hotServer && model.path && path.resolve(hotServer.modelPath || '') === path.resolve(model.path) && hotServer.status === 'running') {
     const healthy = await health(hotServer.port);
@@ -872,6 +1372,7 @@ async function startServerInner(cfg, model, opts = {}) {
           // 当前模型降为新的热备，两个小模型互换，下一次切回同样免加载。
           hotServer = previous;
           hotProc = oldProc;
+          trimHotPool();
         } else {
           void retirePid(previous.pid, previous.port).catch(() => {});
         }
@@ -879,24 +1380,58 @@ async function startServerInner(cfg, model, opts = {}) {
       server = incoming;
       proc = incomingProc;
       try {
-        fs.writeFileSync(SERVER_FILE, JSON.stringify({
+        writeJsonAtomicSync(SERVER_FILE, {
           pid: server.pid, port: server.port, modelPath: server.modelPath, modelName: server.modelName,
           modelId: server.modelId, apiKey: cfg.apiKey, startedAt: server.startedAt, exe: server.exe,
+          engine: server.engine || 'llamacpp', engineLabel: server.engineLabel || '',
+          arenaMiB: server.arenaMiB || 0, diskMoe: Boolean(server.diskMoe),
+          diskShards: server.diskShards || [], diskStream: Boolean(server.diskStream),
           hotPid: hotServer?.pid || null, hotPort: hotServer?.port || null, hotModelId: hotServer?.modelId || '',
           ctx: server.ctx, ngl: server.ngl, tierPlan: server.tierPlan, threads: server.threads,
+          ctxSource: server.ctxSource || null, ctxRequested: server.ctxRequested || null,
+          ctxReason: server.ctxReason || '', ctxAdjusted: Boolean(server.ctxAdjusted),
+          nativeContextLength: server.nativeContextLength || null,
           backend: server.backend, reasoningEffort: server.reasoningEffort,
-        }, null, 2), 'utf8');
+          buildInfo: server.buildInfo || server.probe?.buildInfo || null,
+          probeSource: server.probeSource || server.probe?.source || '',
+          probeReason: server.probeReason || server.probe?.reason || '',
+          modalities: server.capabilities?.modalities || server.probe?.modalities || null,
+          modelStatus: server.capabilities?.modelStatus || server.probe?.modelStatus || null,
+          totalSlots: server.capabilities?.totalSlots || server.probe?.totalSlots || null,
+          inputModalities: server.capabilities?.inputModalities || server.probe?.inputModalities || null,
+        });
       } catch { /* ignore */ }
       return server;
     }
     // 热备进程已经死了，回收后继续按正常流程加载。
     await retireHot();
   }
-  // 启动第三个模型前先回收旧热备，避免两个空闲进程 + 新模型同时占内存。
-  if (hotServer) await retireHot();
+  // 启动新模型前：容量允许就先把旧热备降级到额外槽，否则回收，避免空闲进程拖内存。
+  if (hotServer) {
+    if (hotKeepable(hotServer) && extraHot.length < hotPoolCap() - 1) {
+      pushExtraHot(hotServer, hotProc);
+      hotServer = null;
+      hotProc = null;
+    } else {
+      await retireHot();
+    }
+  }
+  while (extraHot.length >= hotPoolCap()) {
+    const old = extraHot.pop();
+    if (old?.state?.pid) void retirePid(old.state.pid, old.state.port).catch(() => {});
+  }
 
-  const rt = detectRuntime(cfg);
-  if (!rt.installed) throw new Error('还没装 llama.cpp 运行时：先在面板里点「下载运行时」或填写 llama-server 路径');
+  // 引擎二选一：llama-server（常规/GPU）或 disktui（磁盘流式，权重不常驻）。
+  // 显式 opts.engine 优先；其次按模型目录的 engineHint / diskStream 自动选，
+  // 最后才用全局设置。这样 23GB 的 Qwen4 不会误走 llama-server 的 mmap。
+  const hinted = opts.engine || model?.engineHint || (model?.diskStream ? 'diskinfer' : '');
+  const engine = normalizeEngine(hinted || cfg.runtime?.engine);
+  const rt = engine === 'diskinfer' ? detectDiskinfer(cfg) : detectRuntime(cfg);
+  if (!rt.installed) {
+    throw new Error(engine === 'diskinfer'
+      ? '还没找到 diskinfer 的 disktui.exe：在面板「磁盘流式引擎」里填写路径，或把 diskinfer-desktop 放到桌面'
+      : '还没装 llama.cpp 运行时：先在面板里点「下载运行时」或填写 llama-server 路径');
+  }
 
   // 蓝绿切换：先在新端口把新模型拉起来，确认健康后再停旧进程。
   // 这样新模型加载失败时旧服务仍然可用，也不会出现“旧 server 已杀、新 server 没起来”
@@ -937,20 +1472,58 @@ async function startServerInner(cfg, model, opts = {}) {
     }
     if (i === 11) throw new Error(`端口 ${cfgPort}~${cfgPort + 11} 都被占用了`);
   }
-  const threads = Number(cfg.runtime.threads) || physicalThreads();
-  const autoCtx = await recommendedContext(cfg, model);
+  const ms = (cfg.runtime.modelSettings && cfg.runtime.modelSettings[model.modelId]) || {};
+  const threads = Number(ms.threads) || Number(cfg.runtime.threads) || physicalThreads();
+  // 磁盘流式不用 recommendedContext 的“内存能放多少权重”算法：权重根本不在内存里。
+  // 它的上限由 diskMaxCtx（默认 64K）和模型原生窗口共同决定，再让用户选择值兜底。
+  const autoCtx = engine === 'diskinfer'
+    ? diskContextCap(cfg, model)
+    : await recommendedContext(cfg, model);
+  const arenaMiB = engine === 'diskinfer' ? diskArenaMiB(cfg, model) : 0;
   const requestedCtx = Number(opts.ctx);
-  const chosenCtx = selectedContext(cfg, model) || (requestedCtx > 0 ? requestedCtx : 0);
+  const chosenCtx = Number(ms.ctx) > 0 ? Number(ms.ctx) : (selectedContext(cfg, model) || (requestedCtx > 0 ? requestedCtx : 0));
   // 用户按模型选定的上下文优先；API 传值只在没有用户选择时兜底。两者都只是上限，仍不能超过本机内存能承受的自动值。
   let ctx = chosenCtx > 0 ? Math.min(chosenCtx, autoCtx) : autoCtx;
+  // diskinfer 的权重不在内存里，但 KV 仍在 RAM；Qwen4 64K f16 KV 可能 6–13GB，
+  // 16GB 机器上不能只看 diskMaxCtx。按 GGUF 元数据估 KV，超预算就逐档下调。
+  let diskKvGB = 0;
+  let diskKvBefore = 0;
+  let diskKvBudget = 0;
+  let diskCtxClamped = false;
+  if (engine === 'diskinfer') {
+    const meta = readGgufMeta(model.firstGguf || model.path);
+    const budgetGB = Math.max(1, os.totalmem() / 1073741824 - arenaMiB / 1024 - 3);
+    diskKvBudget = budgetGB;
+    diskKvBefore = gbOf(estimateKvBytes(meta, ctx, 'f16'));
+    diskKvGB = diskKvBefore;
+    while (ctx > 4096 && diskKvGB > budgetGB) {
+      ctx = Math.max(4096, Math.floor(ctx / 2));
+      diskKvGB = gbOf(estimateKvBytes(meta, ctx, 'f16'));
+      diskCtxClamped = true;
+    }
+  }
   // v0.8 的三档显存方案不能只停在面板上：lean/balanced 要真的收上下文，
   // 否则用户选了“省显存”仍会按 256K 启动，KV 直接把小显存吃满。
   const supplyProfile = String(cfg.supply?.profile || 'auto');
   if (supplyProfile === 'lean') ctx = Math.min(ctx, 16384);
   else if (supplyProfile === 'balanced') ctx = Math.min(ctx, 65536);
   else if (supplyProfile === 'quality') ctx = Math.min(ctx, 131072);
-  const plan = await computeTierPlan({ ...cfg, runtime: { ...cfg.runtime, build: rt.build } }, model, ctx);
-  let ngl = Number(opts.ngl ?? cfg.runtime.ngl);
+  const plan = engine === 'diskinfer'
+    ? {
+        ngl: 0,
+        blockCount: 0,
+        gpuGB: 0,
+        kvGB: diskKvGB,
+        modelGB: Number(model.gb) || 0,
+        ramNeedGB: 0,
+        diskBacked: true,
+        backend: 'diskinfer',
+        mode: 'disk-stream',
+        note: '权重留在硬盘；按计算图节点读入 arena，常驻内存只有 arena + KV/状态，不走 mmap 换页。'
+          + (diskCtxClamped ? `；KV ${diskKvBefore}GB 超出 ${Math.round(diskKvBudget * 10) / 10}GB 预算，上下文已下调到 ${ctx}。` : ''),
+      }
+    : await computeTierPlan({ ...cfg, runtime: { ...cfg.runtime, build: rt.build } }, model, ctx);
+  let ngl = engine === 'diskinfer' ? 0 : Number(Number.isFinite(Number(ms.ngl)) ? ms.ngl : (opts.ngl ?? cfg.runtime.ngl));
   if ((!Number.isFinite(ngl) || ngl < 0) && cfg.runtime.tiered !== false) ngl = plan.ngl;
   if (!Number.isFinite(ngl) || ngl < 0) ngl = 0;
   // lean 固定 q4_0 KV；balanced 在 4GB 以下显存也用 q4_0，避免 2B + 64K 直接 OOM。
@@ -961,14 +1534,34 @@ async function startServerInner(cfg, model, opts = {}) {
   const threadsBatch = Number(cfg.runtime.threadsBatch) > 0
     ? Math.min(16, Number(cfg.runtime.threadsBatch))
     : Math.min(16, threads * 2);
-  const args = buildArgs(cfg, model, port, { ctx, ngl, vramGB: plan.vramGB, cacheType: profileKv }, threads, alias, threadsBatch);
-  const draftModel = resolveDraftModel(cfg, model);
+  // Qwen4 的第二个 GGUF 是 split `-00002-of-00002`，-m 传第一个分片后 loader 会
+  // 自动按 split 编号加载；这里只记录附加文件供面板展示，不额外传 --ple。
+  const diskShards = engine === 'diskinfer' ? findPleShards(model) : [];
+  const diskMoe = engine === 'diskinfer' && cfg.runtime.diskMoe !== false;
+  const startArgsOpts = { ctx, ngl, vramGB: plan.vramGB, cacheType: String(ms.kvCache || profileKv) };
+  const args = engine === 'diskinfer'
+    ? buildDiskArgs({
+        modelPath: model.path,
+        port,
+        ctx,
+        threads,
+        ubatch: Number(cfg.runtime.ubatch) || 512,
+        arenaMiB,
+        moe: diskMoe,
+      })
+    : buildArgs(cfg, model, port, startArgsOpts, threads, alias, threadsBatch);
+  // buildArgs 在里面探测到了 mmproj / KV 目录；把结果带回候选状态。
+  const kvDir = String(startArgsOpts._kvDir || '');
+  const mmprojPath = String(startArgsOpts._mmproj || '');
+  const draftModel = engine === 'diskinfer' ? '' : resolveDraftModel(cfg, model);
   // build 12606 的 --spec-type 默认 none；只挂 -md 只会把草稿模型加载进内存，
   // 不会参与解码。这里把面板/配置里的开关翻译成真正的 --spec-type。
   const rawSpecType = String(cfg.runtime.specType || 'auto').trim().toLowerCase();
-  const specType = rawSpecType === 'auto'
-    ? (Boolean(cfg.runtime.speculative) || Boolean(draftModel) ? 'draft-simple' : 'off')
-    : rawSpecType;
+  const specType = engine === 'diskinfer'
+    ? 'off'
+    : rawSpecType === 'auto'
+      ? (Boolean(cfg.runtime.speculative) || Boolean(draftModel) ? 'draft-simple' : 'off')
+      : rawSpecType;
   if (specType === 'draft-simple' && draftModel) {
     // 2GB MX250 上 0.8B 草稿也放 GPU 只会更慢，固定 0；大显存才交给 auto。
     const draftNgl = Number(plan.vramGB) > 4 ? 'auto' : '0';
@@ -995,6 +1588,7 @@ async function startServerInner(cfg, model, opts = {}) {
   const specEnabled = Boolean(args.includes('--spec-type'));
 
   const logFile = path.join(logDir(), `server-${Date.now()}.log`);
+  pruneServerLogs();
   const out = fs.createWriteStream(logFile, { flags: 'a' });
   out.write(`# ${new Date().toISOString()}\n# ${rt.exe} ${args.map((a) => (a.includes(' ') ? JSON.stringify(a) : a)).join(' ')}\n`);
 
@@ -1014,22 +1608,43 @@ async function startServerInner(cfg, model, opts = {}) {
     ngl,
     tierPlan: plan,
     threads,
-    backend: rt.build || cfg.runtime.build || '',
+    backend: engine === 'diskinfer' ? 'diskinfer' : (rt.build || cfg.runtime.build || ''),
     reasoningEffort: cfg.runtime.reasoningEffort || 'default',
     logFile,
+    kvDir,
+    mmproj: mmprojPath,
     exe: rt.exe,
-    params: {
-      flashAttn: cfg.runtime.flashAttn,
-      kvCache: resolveKvCache(cfg, model.path, ctx, { vramGB: plan.vramGB, cacheType: profileKv }),
-      batch: cfg.runtime.batch,
-      ubatch: cfg.runtime.ubatch,
-      mmap: cfg.runtime.mmap,
-      mlock: cfg.runtime.mlock,
-      parallel: cfg.runtime.parallel,
-      speculative: specEnabled,
-      specType: specEnabled ? specType : 'off',
-      draftModel: specType === 'draft-simple' ? draftModel : '',
-    },
+    engine,
+    engineLabel: engine === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : 'llama.cpp',
+    arenaMiB,
+    diskMoe,
+    diskShards,
+    diskStream: engine === 'diskinfer',
+    params: engine === 'diskinfer'
+      ? {
+          engine: 'diskinfer',
+          engineLabel: `diskinfer ${DISKINFER_VERSION}`,
+          arenaMiB,
+          moe: diskMoe,
+          pleShards: diskShards,
+          ubatch: Number(cfg.runtime.ubatch) || 512,
+          threads,
+          ctx,
+          parallel: 1,
+          diskStream: true,
+        }
+      : {
+          flashAttn: cfg.runtime.flashAttn,
+          kvCache: resolveKvCache(cfg, model.path, ctx, { vramGB: plan.vramGB, cacheType: profileKv }),
+          batch: cfg.runtime.batch,
+          ubatch: cfg.runtime.ubatch,
+          mmap: cfg.runtime.mmap,
+          mlock: cfg.runtime.mlock,
+          parallel: cfg.runtime.parallel,
+          speculative: specEnabled,
+          specType: specEnabled ? specType : 'off',
+          draftModel: specType === 'draft-simple' ? draftModel : '',
+        },
   };
 
   let child = null;
@@ -1055,19 +1670,19 @@ async function startServerInner(cfg, model, opts = {}) {
       pushLog('spawn error: ' + e.message);
     });
     myChild.on('exit', (code, signal) => {
-      pushLog(`llama-server 退出 code=${code} signal=${signal || ''} port=${port}`);
+      const engineName = engine === 'diskinfer' ? 'diskinfer' : 'llama-server';
+      pushLog(`${engineName} 退出 code=${code} signal=${signal || ''} port=${port}`);
       if (myGen !== generation) return; // 已被回退重试替换掉的旧候选，不影响新状态
       if (candidate.status === 'loading' || candidate.status === 'running') {
         candidate.status = 'error';
-        candidate.error = `llama-server 退出（code ${code}）`;
+        candidate.error = `${engineName} 退出（code ${code}）`;
       }
       if (hotProc === myChild) {
         hotProc = null;
-        if (hotServer && hotServer.pid === myChild.pid) {
-          hotServer.status = 'stopped';
-          hotServer.pid = null;
-        }
+        if (hotServer && hotServer.pid === myChild.pid) hotServer = null;
       }
+      const extraIdx2 = extraHot.findIndex((x) => x?.proc === myChild);
+      if (extraIdx2 >= 0) extraHot.splice(extraIdx2, 1);
       if (proc === myChild) proc = null;
       // 只有当前生效的 server 才清理 server.json；旧进程退出不能删掉新进程的状态文件。
       if (server === candidate) {
@@ -1119,9 +1734,9 @@ async function startServerInner(cfg, model, opts = {}) {
       // 只要日志里出现分配失败，就自动退回 CPU（ngl=0）再拉一次；这是保命路径，
       // 不改变用户原本的 GPU 参数，失败后仍保留原始错误。
       let gpuOom = false;
-      if (Number(ngl) > 0 && cfg.runtime.autoCpuFallback !== false && cfg.supply?.allowCpuFallback !== false) {
+      if (engine !== 'diskinfer' && Number(ngl) > 0 && cfg.runtime.autoCpuFallback !== false && cfg.supply?.allowCpuFallback !== false) {
         try {
-          const tail = fs.readFileSync(logFile, 'utf8').slice(-12000);
+          const tail = readTail(logFile, 16 * 1024);
           gpuOom = /failed to allocate|out of memory|ErrorOutOfDeviceMemory|Device memory allocation|OOM/i.test(tail);
         } catch { /* ignore */ }
       }
@@ -1157,6 +1772,64 @@ async function startServerInner(cfg, model, opts = {}) {
     throw e;
   }
   candidate.status = 'running';
+  // P1：--slot-save-path 只是把 KV 落盘；进程重启后还要显式 restore 才会复用。
+  // 只做 best-effort：/slots 不存在或 restore 失败就静默关闭，不影响模型启动。
+  if (kvDir) {
+    try {
+      pruneKvCache(kvDir);
+      candidate.kvRestored = await restoreKvSlot(port, cfg.apiKey, kvDir);
+    } catch { candidate.kvRestored = false; }
+  }
+
+  // 启动参数里的 -c 只是请求值，llama.cpp 可能因 KV/显存/模板自我调整。
+  // 运行态一律以 /props.default_generation_settings.n_ctx 为准，避免把
+  // GGUF 的 1M/256K 声明当成当前真实窗口写给 Harness。
+  const probeBase = {
+    port,
+    apiKey: cfg.apiKey,
+    modelId: candidate.modelId,
+    modelPath: candidate.modelPath,
+    baseCapabilities: model.capabilities || {},
+    requestedCtx: candidate.ctx,
+    timeoutMs: 2000,
+  };
+  const probed = await (engine === 'diskinfer' ? probeDiskinfer(probeBase) : probeLlamaServer(probeBase)).catch((e) => ({
+    ok: false,
+    source: 'heuristic',
+    engine,
+    reason: 'network',
+    error: e?.message || 'probe failed',
+    capabilities: effectiveCapabilities(model.capabilities || {}, {}),
+  }));
+  const declaredCtx = Math.max(
+    Number(model.contextLength) || 0,
+    Number(model.capabilities?.nativeContextLength) || 0,
+  );
+  const ctxView = resolveContextView({
+    requestedCtx: candidate.ctx,
+    probed,
+    metaContextLength: declaredCtx,
+  });
+  candidate.capabilities = probed.capabilities || effectiveCapabilities(model.capabilities || {}, probed);
+  candidate.probe = probed;
+  candidate.probeSource = probed.source || 'heuristic';
+  candidate.probeReason = probed.reason || '';
+  candidate.supportsTools = candidate.capabilities?.supportsTools ?? null;
+  candidate.buildInfo = probed.buildInfo || '';
+  candidate.ctxRequested = ctxView.requested || null;
+  candidate.ctxSource = ctxView.source;
+  candidate.ctxReason = ctxView.reason;
+  candidate.nativeContextLength = ctxView.declared || null;
+  candidate.ctxAdjusted = ctxView.adjusted;
+  if (probed.ok) candidate.chatTemplateCaps = probed.chatTemplateCaps;
+  if (ctxView.effective > 0) candidate.ctx = ctxView.effective;
+  if (ctxView.adjusted) {
+    pushLog(`实际上下文按 /props 校正：请求 ${ctxView.requested} -> 实际 ${ctxView.effective}（GGUF 声明 ${ctxView.declared}）`);
+  } else if (ctxView.source === 'probe') {
+    pushLog(`上下文来源：/props 实测 ${ctxView.effective}（GGUF 声明 ${ctxView.declared}）`);
+  } else {
+    pushLog(`上下文来源：GGUF 元数据回退 ${ctxView.effective}（声明 ${ctxView.declared}；探针不可用：${ctxView.reason || 'unknown'}）`);
+  }
 
   // 新服务已就绪：小模型留在热备，切回时直接复用；大模型立即回收释放内存。
   if (previous && previous.pid && previous.pid !== candidate.pid) {
@@ -1170,14 +1843,15 @@ async function startServerInner(cfg, model, opts = {}) {
 
   server = candidate;
   proc = child;
-  if (opts.warmup !== false) {
+  if (opts.warmup !== false && engine !== 'diskinfer') {
     // 预热只影响首 token，不应让“切换模型”多等最多 8 秒；放到后台跑。
+    // diskinfer 预热会真的从硬盘读一遍权重，代价远大于收益，直接跳过。
     void warmupOnce(port, cfg)
       .then(() => { if (!warmedPorts.has(port)) pushLog('预热请求未成功，首个真实请求仍会稍慢'); })
       .catch(() => {});
   }
   try {
-    fs.writeFileSync(SERVER_FILE, JSON.stringify({
+    writeJsonAtomicSync(SERVER_FILE, {
       pid: server.pid,
       port,
       modelPath: server.modelPath,
@@ -1186,16 +1860,39 @@ async function startServerInner(cfg, model, opts = {}) {
       apiKey: cfg.apiKey,
       startedAt: server.startedAt,
       exe: rt.exe,
+      engine: server.engine || 'llamacpp',
+      engineLabel: server.engineLabel || '',
+      arenaMiB: server.arenaMiB || 0,
+      diskMoe: Boolean(server.diskMoe),
+      diskShards: server.diskShards || [],
+      diskStream: Boolean(server.diskStream),
       ctx: server.ctx,
+      ctxSource: server.ctxSource || null,
+      ctxRequested: server.ctxRequested || null,
+      ctxReason: server.ctxReason || '',
+      ctxAdjusted: Boolean(server.ctxAdjusted),
+      nativeContextLength: server.nativeContextLength || null,
+      supportsTools: server.supportsTools ?? null,
+      capabilities: server.capabilities || null,
+      chatTemplateCaps: server.chatTemplateCaps || null,
       ngl: server.ngl,
       tierPlan: server.tierPlan,
       threads: server.threads,
       backend: server.backend,
       reasoningEffort: server.reasoningEffort,
+      mmproj: server.mmproj || '',
+      kvDir: server.kvDir || '',
+      buildInfo: server.buildInfo || server.probe?.buildInfo || null,
+      probeSource: server.probeSource || server.probe?.source || '',
+      probeReason: server.probeReason || server.probe?.reason || '',
+      modalities: server.capabilities?.modalities || server.probe?.modalities || null,
+      modelStatus: server.capabilities?.modelStatus || server.probe?.modelStatus || null,
+      totalSlots: server.capabilities?.totalSlots || server.probe?.totalSlots || null,
+      inputModalities: server.capabilities?.inputModalities || server.probe?.inputModalities || null,
       hotPid: hotServer?.pid || null,
       hotPort: hotServer?.port || null,
       hotModelId: hotServer?.modelId || '',
-    }, null, 2), 'utf8');
+    });
   } catch {
     /* ignore */
   }
@@ -1299,6 +1996,12 @@ export function restartServer(cfg, model, opts = {}) {
   });
 }
 
+/** 兼容旧调用：返回成功的探针结果；失败返回 null。新代码直接用 probeLlamaServer。 */
+export async function probeServerProps(port, apiKey, opts = {}) {
+  const result = await probeLlamaServer({ port, apiKey, ...opts });
+  return result.ok ? result : null;
+}
+
 export function serverStatus() {
   return {
     ...server,
@@ -1308,6 +2011,13 @@ export function serverStatus() {
     hot: hotServer && hotServer.status === 'running'
       ? { modelId: hotServer.modelId, modelName: hotServer.modelName, port: hotServer.port, ctx: hotServer.ctx, ngl: hotServer.ngl }
       : null,
+    hotPool: extraHot.filter((x) => x?.state?.status === 'running').map((x) => ({
+      modelId: x.state.modelId, modelName: x.state.modelName, port: x.state.port, ctx: x.state.ctx,
+    })),
+    hotPoolCapacity: hotPoolCap(),
+    hotPoolBudgetGB: Math.round(hotPoolBudgetGB() * 10) / 10,
+    hotPoolUsageGB: Math.round(hotPoolUsageGB() * 10) / 10,
+    mmproj: server.mmproj || '',
   };
 }
 
@@ -1335,6 +2045,39 @@ export async function adoptServer(cfg) {
       fs.rmSync(SERVER_FILE, { force: true });
       return null;
     }
+    const adoptedEngine = normalizeEngine(saved.engine || (/disktui/i.test(String(saved.exe || '')) ? 'diskinfer' : 'llamacpp'));
+    const probed = await (adoptedEngine === 'diskinfer'
+      ? probeDiskinfer({
+          port: saved.port,
+          modelId: saved.modelId,
+          modelPath: saved.modelPath,
+          baseCapabilities: saved.capabilities || {},
+          timeoutMs: 2000,
+        })
+      : probeLlamaServer({
+          port: saved.port,
+          apiKey: cfg.apiKey,
+          modelId: saved.modelId,
+          modelPath: saved.modelPath,
+          baseCapabilities: saved.capabilities || {},
+          buildInfo: saved.buildInfo || '',
+          useCache: false,
+          timeoutMs: 2000,
+        })).catch((e) => ({
+      ok: false,
+      source: 'heuristic',
+      engine: adoptedEngine,
+      reason: 'network',
+      error: e?.message || 'probe failed',
+      capabilities: effectiveCapabilities(saved.capabilities || {}, {}),
+    }));
+    const caps = probed.capabilities || effectiveCapabilities(saved.capabilities || {}, probed);
+    // 接管已有实例时同样以 /props 为准；探针失败就承认这是上次落盘的启动值。
+    const adoptedCtx = resolveContextView({
+      requestedCtx: saved.ctxRequested || saved.ctx || cfg.runtime?.ctx,
+      probed,
+      metaContextLength: Math.max(Number(saved.nativeContextLength) || 0, Number(saved.ctx) || 0),
+    });
     server = {
       status: 'running',
       port: saved.port,
@@ -1344,19 +2087,51 @@ export async function adoptServer(cfg) {
       pid: saved.pid,
       startedAt: saved.startedAt || null,
       error: null,
-      logTail: ['（已接管上一次启动的 llama-server，PID ' + saved.pid + '）'],
+      logTail: ['（已接管上一次启动的 ' + (adoptedEngine === 'diskinfer' ? 'diskinfer' : 'llama-server') + '，PID ' + saved.pid + '）'],
       adopted: true,
-      ctx: saved.ctx || cfg.runtime?.ctx || null,
+      engine: adoptedEngine,
+      engineLabel: adoptedEngine === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : 'llama.cpp',
+      arenaMiB: Number(saved.arenaMiB) || 0,
+      diskMoe: Boolean(saved.diskMoe),
+      diskShards: Array.isArray(saved.diskShards) ? saved.diskShards : [],
+      diskStream: adoptedEngine === 'diskinfer',
+      ctx: adoptedCtx.effective || null,
+      ctxSource: adoptedCtx.source,
+      ctxRequested: adoptedCtx.requested || null,
+      ctxReason: adoptedCtx.reason,
+      ctxAdjusted: adoptedCtx.adjusted,
+      nativeContextLength: adoptedCtx.declared || null,
       ngl: saved.ngl ?? cfg.runtime?.ngl ?? null,
       tierPlan: saved.tierPlan || null,
       threads: saved.threads || cfg.runtime?.threads || null,
       backend: saved.backend || cfg.runtime?.build || '',
       reasoningEffort: saved.reasoningEffort || cfg.runtime?.reasoningEffort || 'default',
-      params: null,
+      mmproj: saved.mmproj || '',
+      kvDir: saved.kvDir || '',
+      chatTemplateCaps: probed.chatTemplateCaps || saved.chatTemplateCaps || null,
+      supportsTools: probed.ok
+        ? (probed.supportsTools ?? caps.supportsTools ?? null)
+        : (saved.supportsTools ?? caps.supportsTools ?? null),
+      probe: probed,
+      probeSource: probed.source || 'heuristic',
+      probeReason: probed.reason || '',
+      buildInfo: probed.buildInfo || saved.buildInfo || '',
+      capabilities: caps,
+      params: adoptedEngine === 'diskinfer'
+        ? {
+            engine: 'diskinfer',
+            engineLabel: `diskinfer ${DISKINFER_VERSION}`,
+            arenaMiB: Number(saved.arenaMiB) || 0,
+            moe: Boolean(saved.diskMoe),
+            pleShards: Array.isArray(saved.diskShards) ? saved.diskShards : [],
+            ctx: adoptedCtx.effective || null,
+            diskStream: true,
+          }
+        : null,
     };
     // 接管的是上一次已经跑起来、且 /health 通过的实例，预热不应挡首个请求；
-    // 后台再补一次 warmup，避免每次重启网关都白等最多 8 秒。
-    void warmupOnce(server.port, cfg).catch(() => {});
+    // 后台再补一次 warmup，避免每次重启网关都白等最多 8 秒。diskinfer 跳过。
+    if (adoptedEngine !== 'diskinfer') void warmupOnce(server.port, cfg).catch(() => {});
     return server;
   } catch {
     return null;
@@ -1378,7 +2153,7 @@ export async function chat(cfg, messages, opts = {}) {
   if (opts.reasoningEffort && opts.reasoningEffort !== 'default') body.reasoning_effort = opts.reasoningEffort;
   if (opts.chatTemplateKwargs) body.chat_template_kwargs = opts.chatTemplateKwargs;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Number(opts.timeoutMs) || 180000);
+  const timer = setTimeout(() => ctrl.abort(), Number(opts.timeoutMs) || (server.engine === 'diskinfer' ? 600000 : 180000));
   try {
     const res = await fetch(`${apiBase(server.port)}/chat/completions`, {
       method: 'POST',

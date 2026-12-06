@@ -1,4 +1,4 @@
-// 插件自带的本地媒体推理：下载 stable-diffusion.cpp 运行时（约 30MB），
+// 插件内置的本地媒体推理：stable-diffusion.cpp 引擎随包发布，
 // 用插件媒体目录里的 SD-Turbo 在本机出图；视频用本地图像 + ffmpeg 运镜合成。
 // 不依赖 ComfyUI、Python、云 API；首次生成会自动准备运行时，模型仍需在媒体页下载。
 
@@ -7,21 +7,27 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
-import { DATA_DIR, ensureDir, expandHome } from './settings.mjs';
+import { fileURLToPath } from 'node:url';
+import { DATA_DIR, ensureDir, expandHome, writeJsonAtomicSync, loadConfig } from './settings.mjs';
 import { stopServer } from './runtime.mjs';
 import { scanMedia } from './media.mjs';
 import { findMediaFamily, mediaDefaultFrames, mediaDefaultFps, mediaDefaultSteps, mediaInputMode } from './media-catalog.mjs';
 
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BUNDLED_SD_DIR = path.join(PLUGIN_ROOT, 'assets', 'runtime', 'media', 'sd');
+const BUNDLED_LEGACY_SD_DIR = path.join(PLUGIN_ROOT, 'assets', 'runtime', 'media', 'sd-legacy');
 const RUNTIME_DIR = path.join(DATA_DIR, 'media', 'runtime', 'sd');
 const FFMPEG_DIR = path.join(DATA_DIR, 'media', 'runtime', 'ffmpeg');
 const RUNTIME_ZIP = path.join(RUNTIME_DIR, 'sd-win-vulkan.zip');
 const OUTPUT_DIR = path.join(DATA_DIR, 'media', 'outputs');
 const LOG_DIR = path.join(DATA_DIR, 'media', 'logs');
 const RUNTIME_URLS = [
-  'https://gh-proxy.com/https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1106-532d2c1/sd-master-532d2c1-bin-win-vulkan-x64.zip',
-  'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1106-532d2c1/sd-master-532d2c1-bin-win-vulkan-x64.zip',
+  'https://gh-proxy.com/https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1195-f036d77/sd-master-f036d77-bin-win-vulkan-x64.zip',
+  'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1195-f036d77/sd-master-f036d77-bin-win-vulkan-x64.zip',
 ];
-const RUNTIME_VERSION = 'master-1106-532d2c1';
+const RUNTIME_VERSION = 'master-1195-f036d77';
+const BUNDLED_RUNTIME_VERSION = 'master-1195-f036d77';
+const LEGACY_RUNTIME_VERSION = 'master-1106-532d2c1';
 const FFMPEG_URLS = [
   'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip',
   'https://gh-proxy.com/https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip',
@@ -92,33 +98,93 @@ function walkFind(dir, names, depth = 0) {
   return '';
 }
 
+/** 读硬件缓存：2GB 显存优先用 1106（实测比 1195 快近一倍），4GB+ 用 1195。 */
+function hardwareVramGB() {
+  try {
+    const hw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'hardware.json'), 'utf8'));
+    return Number(hw.vramGB || hw.primaryGpu?.vramGB || 0) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function pickBundledSdExe() {
+  const latest = walkFind(BUNDLED_SD_DIR, ['sd-cli.exe', 'sd.exe']);
+  const legacy = walkFind(BUNDLED_LEGACY_SD_DIR, ['sd-cli.exe', 'sd.exe']);
+  const vram = hardwareVramGB();
+  if (vram > 0 && vram < 4 && legacy) return legacy;
+  return latest || legacy;
+}
+
 export function sdExePath() {
-  return walkFind(RUNTIME_DIR, ['sd-cli.exe', 'sd.exe']);
+  // 发布包内置媒体引擎；数据目录的旧版只作为兜底。
+  return pickBundledSdExe() || walkFind(RUNTIME_DIR, ['sd-cli.exe', 'sd.exe']);
 }
 
 function runtimePublic() {
   const exe = sdExePath();
   const job = runtimeJob;
+  const legacy = Boolean(exe && exe.startsWith(BUNDLED_LEGACY_SD_DIR));
+  const bundled = Boolean(exe && (exe.startsWith(BUNDLED_SD_DIR) || legacy));
   return {
     installed: Boolean(exe),
-    version: RUNTIME_VERSION,
-    path: exe || RUNTIME_DIR,
+    bundled,
+    version: legacy ? LEGACY_RUNTIME_VERSION : bundled ? BUNDLED_RUNTIME_VERSION : RUNTIME_VERSION,
+    path: exe || BUNDLED_SD_DIR,
     downloading: Boolean(job && job.status === 'running'),
     percent: job ? Math.round(job.percent * 10) / 10 : (exe ? 100 : 0),
     error: job?.error || '',
   };
 }
 
+function pruneOutputs(maxFiles = 60, maxBytes = 2 * 1024 * 1024 * 1024) {
+  try {
+    ensureDir(OUTPUT_DIR);
+    const rows = fs.readdirSync(OUTPUT_DIR).map((n) => {
+      const file = path.join(OUTPUT_DIR, n);
+      try {
+        const st = fs.statSync(file);
+        return { file, n, at: st.mtimeMs, size: st.size, dir: st.isDirectory() };
+      } catch { return null; }
+    }).filter(Boolean).sort((a, b) => b.at - a.at);
+    // 清理超过 1 天的 LoRA 临时目录。
+    for (const r of rows) {
+      if (r.dir && /^\.lora/.test(r.n) && Date.now() - r.at > 24 * 60 * 60 * 1000) {
+        try { fs.rmSync(r.file, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+    let total = 0;
+    let count = 0;
+    for (const r of rows) {
+      if (r.dir) continue;
+      count += 1;
+      total += r.size;
+      if (count > maxFiles || total > maxBytes) {
+        try { fs.rmSync(r.file, { force: true }); } catch { /* ignore */ }
+        total -= r.size;
+        count -= 1;
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+let outputsCacheAt = 0;
+let outputsCache = [];
+
 function outputPublic(cfg) {
+  if (Date.now() - outputsCacheAt < 60000 && outputsCache.length) return outputsCache;
   ensureDir(OUTPUT_DIR);
+  pruneOutputs();
   let names = [];
   try { names = fs.readdirSync(OUTPUT_DIR); } catch { /* ignore */ }
-  return names
+  outputsCache = names
     .filter((n) => /\.(png|jpg|jpeg|webp|mp4|avi|webm)$/i.test(n))
     .map((n) => {
       const p = path.join(OUTPUT_DIR, n);
       let st = null;
+      let meta = null;
       try { st = fs.statSync(p); } catch { /* ignore */ }
+      try { meta = JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, n + '.json'), 'utf8')); } catch { /* ignore */ }
       const kind = /\.(mp4|avi|webm)$/i.test(n) ? 'video' : 'image';
       return {
         name: n,
@@ -126,10 +192,25 @@ function outputPublic(cfg) {
         bytes: st?.size || 0,
         at: st?.mtime?.toISOString?.() || '',
         url: '/api/local-llm/media-output?name=' + encodeURIComponent(n),
+        prompt: meta?.prompt || '',
+        modelName: meta?.modelName || '',
+        familyId: meta?.familyId || '',
+        negative: meta?.negative || '',
+        seed: meta?.seed ?? null,
+        width: meta?.width || 0,
+        height: meta?.height || 0,
+        frames: meta?.frames || 0,
+        fps: meta?.fps || 0,
+        steps: meta?.steps || 0,
+        elapsedMs: meta?.elapsedMs || 0,
+        favorite: Boolean(meta?.favorite),
+        hasMeta: Boolean(meta),
       };
     })
     .sort((a, b) => String(b.at).localeCompare(String(a.at)))
-    .slice(0, 24);
+    .slice(0, 80);
+  outputsCacheAt = Date.now();
+  return outputsCache;
 }
 
 function installedCheckpoints(cfg, familyId) {
@@ -421,6 +502,23 @@ export async function ensureFfmpeg(cfg = {}) {
 function sanitizePrompt(s) {  return String(s || '').replace(/\r/g, ' ').replace(/\n+/g, ' ').trim().slice(0, 900);
 }
 
+let activeMediaProc = null;
+
+export function cancelMediaGeneration() {
+  if (!activeMediaProc) return { ok: false, reason: '没有正在运行的媒体进程' };
+  try {
+    if (process.platform === 'win32' && activeMediaProc.pid) {
+      const k = spawn('taskkill.exe', ['/pid', String(activeMediaProc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      k.on('error', () => { try { activeMediaProc?.kill(); } catch { /* ignore */ } });
+    } else {
+      try { activeMediaProc.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    return { ok: true, pid: activeMediaProc.pid };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
+
 function runProcess(exe, args, opts = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
@@ -428,29 +526,56 @@ function runProcess(exe, args, opts = {}) {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    activeMediaProc = child;
+    const maxOutput = Math.max(32 * 1024, Number(opts.maxOutputChars) || 32 * 1024);
     let stdout = '';
     let stderr = '';
     let timer = null;
+    let settled = false;
+    let timedOut = false;
+    const append = (current, b) => {
+      const next = current + b.toString();
+      return next.length > maxOutput ? next.slice(-maxOutput) : next;
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
     const timeout = opts.timeoutMs || 20 * 60 * 1000;
     timer = setTimeout(() => {
-      try { child.kill(); } catch { /* ignore */ }
-      reject(new Error('生成超时（' + Math.round(timeout / 60000) + ' 分钟）'));
+      timedOut = true;
+      // Windows 上 sd-cli 会拉起子进程；只 kill 父进程会让显存一直被占。
+      if (process.platform === 'win32') {
+        try {
+          const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          killer.on('error', () => { try { child.kill(); } catch { /* ignore */ } });
+        } catch { try { child.kill(); } catch { /* ignore */ } }
+      } else {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+      // 给进程树 3 秒退出；仍不退出就直接拒绝，避免 Promise 永远挂住。
+      setTimeout(() => finish(reject, new Error('生成超时（' + Math.round(timeout / 60000) + ' 分钟）')), 3000);
     }, timeout);
     child.stdout.on('data', (b) => {
-      const s = b.toString();
-      stdout += s;
-      if (opts.onLine) s.split(/\r?\n/).filter(Boolean).forEach(opts.onLine);
+      stdout = append(stdout, b);
+      if (opts.onLine) b.toString().split(/\r?\n/).filter(Boolean).forEach((line) => {
+        try { opts.onLine(line); } catch { /* ignore */ }
+      });
     });
     child.stderr.on('data', (b) => {
-      const s = b.toString();
-      stderr += s;
-      if (opts.onLine) s.split(/\r?\n/).filter(Boolean).forEach(opts.onLine);
+      stderr = append(stderr, b);
+      if (opts.onLine) b.toString().split(/\r?\n/).filter(Boolean).forEach((line) => {
+        try { opts.onLine(line); } catch { /* ignore */ }
+      });
     });
-    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('error', (e) => { if (activeMediaProc === child) activeMediaProc = null; finish(reject, e); });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0) return resolve({ code, stdout, stderr });
-      reject(new Error('sd-cli 退出码 ' + code + '：' + (stderr || stdout).slice(-600)));
+      if (activeMediaProc === child) activeMediaProc = null;
+      if (timedOut) return finish(reject, new Error('生成超时（' + Math.round(timeout / 60000) + ' 分钟）'));
+      if (code === 0) return finish(resolve, { code, stdout, stderr });
+      finish(reject, new Error('sd-cli 退出码 ' + code + '：' + (stderr || stdout).slice(-600)));
     });
   });
 }
@@ -499,11 +624,11 @@ async function generateImage(cfg, body) {
   ];
   const baseArgs = isQwen
     ? ['-M', 'img_gen', '--diffusion-model', model.diffusion, '--vae', model.vae, '--llm', model.llm, ...common,
-      '--vae-tiling', '--offload-to-cpu', '--backend', 'vulkan1']
+      '--vae-tiling', '--offload-to-cpu', '--backend', 'vulkan0']
     : ['-M', 'img_gen', '--model', model.model, ...common,
       ...(model.preset === 'sd15'
         ? ['--sampling-method', 'dpm++2m', '--backend', 'cpu', '--params-backend', 'cpu', '--auto-fit', 'off', '--threads', '4']
-        : ['--vae-tiling', '--offload-to-cpu', '--backend', 'vulkan1']),
+        : ['--vae-tiling', '--offload-to-cpu', '--backend', 'vulkan0']),
     '-o', out,
   ];
   let loraDir = '';
@@ -738,7 +863,10 @@ export async function generateMedia(cfg, body = {}) {
   const mode = body.mode === 'video' ? 'video' : 'image';
   // 文本模型 llama-server 常驻会占 4GB 左右；和 SD/视频模型同时驻留会让 16GB 机器严重换页，
   // 首次加载 5GB 权重会被拖到 1–2 分钟。生成媒体前先释放文本模型，下一次聊天再自动拉起。
-  try { await stopServer() } catch { /* 没有运行中的文本服务时忽略 */ }
+  // 但用户可以在设置里选择保留文本模型；此时不再无条件 stop，避免频繁切换。
+  if (cfg.lab?.mediaKeepText !== true) {
+    try { await stopServer() } catch { /* 没有运行中的文本服务时忽略 */ }
+  }
   const t0 = Date.now();
   current = {
     status: 'running', mode, startedAt: new Date().toISOString(),
@@ -768,6 +896,23 @@ export async function generateMedia(cfg, body = {}) {
       inputImage: Boolean(out.inputImage),
       width: out.width, height: out.height, frames: out.frames || 0, fps: out.fps || 0,
     };
+    writeJsonAtomicSync(path.join(OUTPUT_DIR, out.name + '.json'), {
+      name: out.name,
+      kind: out.kind || mode,
+      prompt: sanitizePrompt(body.prompt).slice(0, 400),
+      modelName: out.modelName || current.modelName || '',
+      familyId: out.familyId || current.familyId || '',
+      negative: sanitizePrompt(body.negative || '').slice(0, 240),
+      seed: out.seed,
+      width: out.width,
+      height: out.height,
+      steps: out.steps,
+      frames: out.frames || 0,
+      fps: out.fps || 0,
+      elapsedMs: Date.now() - t0,
+      createdAt: new Date().toISOString(),
+    });
+    outputsCacheAt = 0;
     return {
       ok: true,
       mode,
@@ -810,3 +955,39 @@ export function mediaOutputMime(name) {
   if (ext === '.avi') return 'video/x-msvideo';
   return 'application/octet-stream';
 }
+
+/** N17：画廊查询与收藏/删除；元数据只来自生成时落盘的 sidecar。 */
+export function mediaGallery(opts = {}) {
+  const all = outputPublic(loadConfig());
+  const kind = String(opts.kind || '').trim();
+  const q = String(opts.query || '').trim().toLowerCase();
+  const onlyFav = Boolean(opts.favorite);
+  return all.filter((x) => {
+    if (kind && x.kind !== kind) return false;
+    if (onlyFav && !x.favorite) return false;
+    if (q && !(`${x.name} ${x.prompt} ${x.modelName}`.toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+export function setMediaFavorite(name, favorite) {
+  const base = path.basename(String(name || ''));
+  const file = path.join(OUTPUT_DIR, base + '.json');
+  if (!exists(file)) throw new Error('这条生成记录没有元数据，无法收藏');
+  let meta = {};
+  try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new Error('元数据损坏'); }
+  meta.favorite = Boolean(favorite);
+  writeJsonAtomicSync(file, meta);
+  outputsCacheAt = 0;
+  return { name: base, favorite: meta.favorite };
+}
+
+export function deleteMediaOutput(name) {
+  const p = mediaOutputPath(name);
+  if (!p) throw new Error('文件不存在');
+  fs.rmSync(p, { force: true });
+  try { fs.rmSync(path.join(OUTPUT_DIR, path.basename(String(name)) + '.json'), { force: true }); } catch { /* ignore */ }
+  outputsCacheAt = 0;
+  return { name: String(name), deleted: true };
+}
+

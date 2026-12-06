@@ -58,7 +58,13 @@ export function capabilitiesFor(family = {}, quant = {}, rec = {}, opts = {}) {
   const contextLength = Number(rec.contextLength || family.contextLength || 0) || 0;
   const parser = parserFor(name);
   const bridgeEnabled = opts.toolBridge !== false;
-  const supportsTools = isToolCapable(name, paramsB, family);
+  // GGUF 的 chat template 比模型名可靠：R1-Distill 模板会渲染 tool_calls，
+  // 但没有 tools 变量，llama.cpp 实测 supports_tools=false，不能当原生工具模型。
+  const chatTemplate = String(opts.chatTemplate ?? rec.chatTemplate ?? '');
+  const templateTools = chatTemplate ? /\btools\b/.test(chatTemplate) : null;
+  let supportsTools = isToolCapable(name, paramsB, family);
+  if (templateTools === false) supportsTools = false;
+  else if (templateTools === true && family?.supportsTools !== false) supportsTools = true;
   const supportsReasoning = isReasoningModel(name, family.tag, note);
   const visionCandidate = isVisionModel(name, family.tag, note);
   // 名字像视觉模型不代表能收图：下载/导入链路目前不带 mmproj 投影权重时，
@@ -81,11 +87,13 @@ export function capabilitiesFor(family = {}, quant = {}, rec = {}, opts = {}) {
     modelId: rec.modelId || '',
     familyId: family.id || rec.familyId || '',
     contextLength,
+    nativeContextLength: contextLength,
     ctx: contextLength,
     supportsTools,
     toolParser: supportsTools ? parser : 'none',
     toolParserFallback: parser,
     supportsReasoning,
+    supportsReasoningEffort: Boolean(opts.chatTemplateCaps?.supports_reasoning_effort),
     supportsStructured: paramsB >= 2 || Boolean(family.supportsStructured),
     supportsVision,
     visionNote,
@@ -99,6 +107,7 @@ export function capabilitiesFor(family = {}, quant = {}, rec = {}, opts = {}) {
     structuredPolicy: paramsB >= 2 ? 'json-schema' : 'prompt-only',
     engine: 'llama.cpp',
     source: 'gguf',
+    capabilitySource: templateTools === null ? 'heuristic' : 'gguf-template',
     bridge: supportsTools ? 'native' : (bridgeEnabled ? 'text-json' : 'none'),
     notes: [
       !supportsTools && bridgeEnabled ? '没有原生工具模板；可由 Harness 决定走文本工具桥。' : '',
@@ -113,6 +122,102 @@ export function attachCapabilities(rec, family = {}, quant = {}, opts = {}) {
   return { ...rec, capabilities: capabilitiesFor(family, quant, rec, opts) };
 }
 
+function pickBool(...values) {
+  for (const value of values) {
+    if (value === true || value === false) return value;
+  }
+  return null;
+}
+
+/**
+ * 把 llama-server 的实测值合并进静态能力表。
+ * 运行中的上下文以 /props 的 n_ctx 为准，模型声明的
+ * GGUF contextLength 只保留在 nativeContextLength 里，避免 UI/Harness 把
+ * 原生上限误当成当前可用窗口。
+ */
+export function effectiveCapabilities(capabilities = {}, probe = {}) {
+  const caps = { ...(capabilities || {}) };
+  const live = probe && typeof probe === 'object' ? probe : {};
+  const liveCaps = live.capabilities && typeof live.capabilities === 'object' ? live.capabilities : {};
+  // runtime 传进来的是扁平探测结果；service/gateway 传进来的是带 probe 的 server 状态。
+  const source = live.probe && typeof live.probe === 'object' ? live.probe : live;
+  const probeOk = source.ok === true || source.source === 'probe' || source.source === 'diskinfer' || liveCaps.source === 'probe' || liveCaps.source === 'diskinfer';
+  const probeFailed = source.ok === false || source.source === 'heuristic' || liveCaps.source === 'heuristic';
+  const staticSource = caps.staticSource || caps.source || 'gguf';
+  const engine = String(source.engine || liveCaps.engine || '');
+  if (engine) caps.engine = engine;
+
+  if (probeOk) {
+    caps.staticSource = staticSource;
+    caps.source = engine === 'diskinfer' ? 'diskinfer' : 'probe';
+    caps.capabilitySource = caps.source;
+  } else if (probeFailed) {
+    caps.staticSource = staticSource;
+    caps.source = 'heuristic';
+    caps.capabilitySource = 'heuristic';
+    caps.probeReason = String(source.reason || liveCaps.probeReason || '');
+  }
+
+  const buildInfo = String(source.buildInfo || liveCaps.buildInfo || '');
+  if (buildInfo) caps.buildInfo = buildInfo;
+  if (source.chatTemplateCaps && typeof source.chatTemplateCaps === 'object') {
+    caps.chatTemplateCaps = source.chatTemplateCaps;
+  } else if (liveCaps.chatTemplateCaps && typeof liveCaps.chatTemplateCaps === 'object') {
+    caps.chatTemplateCaps = liveCaps.chatTemplateCaps;
+  }
+
+  const modalities = source.modalities && typeof source.modalities === 'object'
+    ? source.modalities
+    : (liveCaps.modalities && typeof liveCaps.modalities === 'object' ? liveCaps.modalities : null);
+  if (modalities) caps.modalities = modalities;
+  const modelStatus = String(source.modelStatus || liveCaps.modelStatus || '');
+  if (modelStatus) caps.modelStatus = modelStatus;
+  const totalSlots = Number(source.totalSlots || liveCaps.totalSlots) || 0;
+  if (totalSlots > 0) caps.totalSlots = totalSlots;
+  const inputModalities = Array.isArray(source.inputModalities)
+    ? source.inputModalities
+    : (Array.isArray(liveCaps.inputModalities) ? liveCaps.inputModalities : null);
+  if (inputModalities && inputModalities.length) caps.inputModalities = inputModalities;
+
+  const actualCtx = Number(source.ctx)
+    || Number(source.nCtx)
+    || Number(live.ctx)
+    || Number(liveCaps.ctx)
+    || (probeOk ? Number(source.contextLength) || Number(liveCaps.contextLength) : 0)
+    || 0;
+  if (actualCtx > 0) {
+    if (Number(source.nCtxTrain) > 0) caps.nativeContextLength = Number(source.nCtxTrain);
+    else caps.nativeContextLength = Number(caps.nativeContextLength || caps.contextLength) || 0;
+    caps.contextLength = actualCtx;
+    caps.ctx = actualCtx;
+    caps.contextSource = 'probe';
+  } else if (Number(source.nCtxTrain) > 0) {
+    caps.nativeContextLength = Number(source.nCtxTrain);
+  }
+
+  const toolSupport = pickBool(source.supportsTools, live.supportsTools, liveCaps.supportsTools);
+  if (toolSupport !== null) {
+    caps.supportsTools = toolSupport;
+    caps.toolParser = toolSupport ? (caps.toolParser && caps.toolParser !== 'none' ? caps.toolParser : (caps.toolParserFallback || 'generic')) : 'none';
+    caps.bridge = toolSupport ? 'native' : (caps.bridge && caps.bridge !== 'none' ? 'text-json' : 'none');
+    caps.toolPolicy = toolSupport ? 'native' : (caps.bridge === 'text-json' ? 'text-bridge' : 'text-only');
+    if (!probeFailed) caps.capabilitySource = 'probe';
+  }
+  const reasoningEffort = pickBool(source.supportsReasoningEffort, liveCaps.supportsReasoningEffort, live.supportsReasoningEffort);
+  if (reasoningEffort !== null) caps.supportsReasoningEffort = reasoningEffort;
+  const structured = pickBool(source.supportsStructured, liveCaps.supportsStructured, live.supportsStructured);
+  if (structured !== null) {
+    caps.supportsStructured = structured;
+    caps.structuredPolicy = structured ? 'json-schema' : 'prompt-only';
+  }
+  const vision = pickBool(source.supportsVision, liveCaps.supportsVision, modalities?.vision, live.supportsVision);
+  if (vision !== null) {
+    caps.supportsVision = vision;
+    caps.visionNote = vision ? '视觉：/props 已报告可用' : '视觉：/props 报告不可用';
+  }
+  return caps;
+}
+
 /** 粗略 token 估算：中文约 1.7 字/token，英文约 4 字符/token。 */
 export function estimateTokens(text) {
   const s = typeof text === 'string' ? text : JSON.stringify(text || '');
@@ -120,6 +225,22 @@ export function estimateTokens(text) {
   const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
   const rest = s.length - cjk;
   return Math.ceil(cjk / 1.7 + rest / 4);
+}
+
+/** 输出 token 分档：小窗口保守，大窗口放开；网关 / tokens / Harness 共用这一份。 */
+export function outputCeilingFor(ctx) {
+  const c = Math.max(1, Number(ctx) || 0);
+  if (c <= 8192) return Math.floor(c / 4);
+  if (c <= 32768) return Math.floor(c / 3);
+  return Math.floor(c / 2);
+}
+
+/** Harness compaction policy 用的输出上限：按模型真实窗口分档，封顶 32768。 */
+export function outputLimitFor(contextWindow) {
+  const c = Math.max(4096, Number(contextWindow) || 4096);
+  const ceiling = outputCeilingFor(c);
+  const out = Math.max(1024, Math.min(32768, ceiling));
+  return Math.max(256, Math.min(out, ceiling));
 }
 
 /** 根据请求和模型能力给出路由决策；不包含任何云端/外部模型调用。 */

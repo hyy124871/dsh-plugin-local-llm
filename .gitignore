@@ -4,5 +4,10 @@ node_modules/
 *.log
 *.gguf
 models/
+dist/
+scripts/tmp-*.mjs
+spec-test.log.err
+buglist-*.md
+upgrade-doc-review.md
 .DS_Store
 Thumbs.db

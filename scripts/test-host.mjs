@@ -38,6 +38,7 @@ const ctx = {
 apply(ctx);
 await new Promise((r) => setTimeout(r, 300));
 if (!tools.length) throw new Error('工具没有注册');
+if (!tools.some((t) => t && t.name === 'local_llm_lab')) throw new Error('实验室工具没有注册');
 if (!route) throw new Error('HTTP 路由没有注册');
 console.log('tool:', tools[0].name, '| params:', Object.keys(tools[0].parameters).join(','));
 
@@ -58,6 +59,14 @@ const post = async (body) => {
 };
 
 const s = await get();
+// D5：面板「上下文预算」依赖 snapshot.budget；未运行时应是 0 上限 + 明确说明，而不是假数字。
+if (!s.budget || typeof s.budget.total !== 'number' || typeof s.budget.advice !== 'string' || typeof s.budget.label !== 'string') {
+  throw new Error('snapshot 缺少 budget 视图: ' + JSON.stringify(s.budget || null).slice(0, 200));
+}
+if (s.budget.total !== 0 || s.budget.level !== 'unknown') {
+  throw new Error('未启动模型时预算不应伪造上限: ' + JSON.stringify(s.budget).slice(0, 200));
+}
+console.log('budget:', s.budget.total, s.budget.level, '|', s.budget.label);
 console.log('GET ok | hw:', s.hardware.cpu.cores + 'C/' + s.hardware.cpu.threads + 'T', s.hardware.ramGB + 'GB', s.hardware.primaryGpu?.name, s.hardware.vramGB + 'GB');
 console.log('recommended:', s.recommended && s.recommended.name, s.recommended && s.recommended.label, '| families:', s.families.length);
 
@@ -82,13 +91,13 @@ console.log('custom removed ->', cleaned.families.length, 'families');
 const modelsDir = path.join(home, 'models');
 fs.mkdirSync(modelsDir, { recursive: true });
 const tiny = path.join(modelsDir, 'tiny-probe.gguf');
-fs.writeFileSync(tiny, Buffer.alloc(1024));
+fs.writeFileSync(tiny, Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(1020)]));
 const imported = await post({ action: 'import', path: tiny });
 console.log('imported:', imported.count, imported.added && imported.added[0] && imported.added[0].id);
 const importedId = imported.added[0].id;
 const afterImport = await get();
-const impModel = afterImport.models.find((m) => m.modelId === importedId);
-console.log('scan imported:', impModel && impModel.imported, impModel && impModel.gb + 'GB');
+const impRec = (afterImport.config.importedModels || []).find((m) => m.id === importedId || m.modelId === importedId);
+console.log('scan imported:', Boolean(impRec), impRec && impRec.gb + 'GB');
 await post({ action: 'removeImported', id: importedId, deleteFiles: false });
 console.log('imported removed');
 

@@ -33,7 +33,7 @@ export const MEDIA_FAMILIES = [
     license: 'StabilityAI-Community',
     homepage: 'https://huggingface.co/stabilityai/sd-turbo',
     tags: ['4 步出图', '2GB 显存可跑', '插件自带引擎'],
-    note: '本机 2GB 显存真正能跑的生图模型：4 步、512×512，CPU 约几分钟一张。首次生成会自动下载约 30MB 的本地推理引擎，不需要 ComfyUI 或 Python。',
+    note: '本机 2GB 显存真正能跑的生图模型：4 步、512×512，CPU 约几分钟一张。插件已内置媒体引擎（2GB 用 1106，4GB+ 用 1195），不需要 ComfyUI 或 Python，也不需要手动下载驱动。',
     components: [
       c('stabilityai/sd-turbo', 'sd_turbo.safetensors', 'checkpoints', 4.86, '主模型', { msRepo: 'AI-ModelScope/sd-turbo' }),
     ],

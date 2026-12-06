@@ -1,0 +1,4 @@
+diskinfer 1.1.0
+upstream: llama.cpp 16f090f
+engine: disktui.exe (single-file, --api-only)
+bundled: 2026-12-04

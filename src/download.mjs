@@ -4,11 +4,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { ensureDir, expandHome, patchConfig, DATA_DIR } from './settings.mjs';
+import { ensureDir, expandHome, patchConfig, DATA_DIR, writeJsonAtomicSync } from './settings.mjs';
 import { scanImported, removeImported } from './importer.mjs';
-import { modelContextLength } from './runtime.mjs';
+import { modelContextLength, readModelMeta } from './runtime.mjs';
 import { capabilitiesFor } from './capabilities.mjs';
 
 const HF_APIS = ['https://hf-mirror.com/api/models', 'https://aifasthub.com/api/models', 'https://huggingface.co/api/models'];
@@ -61,7 +62,10 @@ export async function listRepoFiles(repo, cfg = {}, opts = {}) {
       const list = await res.json();
       const files = (Array.isArray(list) ? list : [])
         .filter((x) => x.type === 'file' && extRe.test(x.path))
-        .map((x) => ({ path: x.path, size: Number(x.size) || 0 }));
+        .map((x) => {
+          const oid = String(x?.lfs?.oid || '').toLowerCase();
+          return { path: x.path, size: Number(x.size) || 0, sha256: /^[0-9a-f]{64}$/.test(oid) ? oid : '' };
+        });
       treeCache.set(cacheKey, { at: Date.now(), files });
       return files;
     } catch (e) {
@@ -74,6 +78,16 @@ export async function listRepoFiles(repo, cfg = {}, opts = {}) {
 }
 
 const EXCLUDE = /(mmproj|imatrix|mtp[-_]|dspark|bf16|f16|fp16|fp32)/i;
+
+/** 同一仓库的视觉投影：下载模型时一并保留，运行时可 --mmproj 接入。 */
+export function pickMmprojFile(all, quant) {
+  const files = Array.isArray(all) ? all : [];
+  const candidates = files.filter((f) => /mmproj[^/]*\.gguf$/i.test(String(f.path || '')));
+  if (!candidates.length) return null;
+  const q = String(quant?.match || quant?.id || '').toLowerCase();
+  const preferred = candidates.find((f) => q && f.path.toLowerCase().includes(q)) || candidates[0];
+  return preferred;
+}
 
 export function pickQuantFiles(all, quant, family) {
   const match = String(quant?.match || quant?.id || '').trim();
@@ -208,9 +222,7 @@ function persistJobs() {
       doneByFile: [],
       error: j.error || null,
     }));
-    const tmp = JOBS_FILE + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
-    fs.renameSync(tmp, JOBS_FILE);
+    writeJsonAtomicSync(JOBS_FILE, list);
   } catch {
     /* ignore */
   }
@@ -291,12 +303,30 @@ export async function startDownload(cfg, family, quant, opts = {}) {
       if (!repo) throw new Error('这个模型没有配置仓库');
       const all = await listRepoFiles(repo, cfg);
       const picked = pickQuantFiles(all, quant, family);
+      const mmproj = pickMmprojFile(all, quant);
       job.files = picked.map((f) => ({
         path: f.path,
         size: f.size,
         dest: path.join(dir, f.path.split('/').pop()),
         urls: fileUrls(cfg, repo, f.path, job.source),
       }));
+      // 视觉投影是同一家族各量化档共享的，放在 <family>/mmproj.gguf；
+      // 不再每个量化目录各存一份，避免 8 个量化档重复下载 1GB 投影。
+      if (mmproj) {
+        const mmprojDest = path.join(path.dirname(dir), 'mmproj.gguf');
+        let have = 0;
+        try { have = fs.statSync(mmprojDest).size; } catch { have = 0; }
+        if (have !== Number(mmproj.size)) {
+          job.files.push({
+            path: mmproj.path,
+            size: mmproj.size,
+            dest: mmprojDest,
+            urls: fileUrls(cfg, repo, mmproj.path, job.source),
+            mmproj: true,
+            shared: true,
+          });
+        }
+      }
       job.doneByFile = job.files.map(() => 0);
       job.totalBytes = job.files.reduce((s, f) => s + f.size, 0);
       const free = freeGB(dir);
@@ -333,9 +363,25 @@ function setDone(job) {
   job.bytesPerSec = Math.round((job.doneBytes * 1000) / elapsed);
 }
 
+function expectedSha(file) {
+  const s = String(file?.sha256 || '').trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(s) ? s : '';
+}
+
+function fileSha256(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const rs = fs.createReadStream(file);
+    rs.on('data', (chunk) => h.update(chunk));
+    rs.on('error', reject);
+    rs.on('end', () => resolve(h.digest('hex').toLowerCase()));
+  });
+}
+
 async function downloadOne(job, cfg, index, f) {
   ensureDir(path.dirname(f.dest));
   const part = f.dest + '.part';
+  const wantSha = expectedSha(f);
   let have = 0;
   try {
     have = fs.statSync(part).size;
@@ -347,10 +393,20 @@ async function downloadOne(job, cfg, index, f) {
     have = 0;
   }
   if (have === f.size && f.size > 0) {
-    fs.renameSync(part, f.dest);
-    job.doneByFile[index] = f.size;
-    setDone(job);
-    return { source: 'resumed' };
+    if (wantSha) {
+      const actual = await fileSha256(part);
+      if (actual !== wantSha) {
+        fs.rmSync(part, { force: true });
+        have = 0;
+        job.lastError = `断点文件 sha256 不匹配（${actual.slice(0, 12)}…），已重新下载`;
+      }
+    }
+    if (have === f.size) {
+      fs.renameSync(part, f.dest);
+      job.doneByFile[index] = f.size;
+      setDone(job);
+      return { source: 'resumed' };
+    }
   }
 
   let lastError = null;
@@ -401,6 +457,15 @@ async function downloadOne(job, cfg, index, f) {
         have = finalSize;
         continue;
       }
+      if (wantSha) {
+        const actual = await fileSha256(part);
+        if (actual !== wantSha) {
+          fs.rmSync(part, { force: true });
+          have = 0;
+          lastError = new Error(`sha256 校验失败（期望 ${wantSha.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…，${candidate.source}）`);
+          continue;
+        }
+      }
       fs.renameSync(part, f.dest);
       job.doneByFile[index] = f.size;
       setDone(job);
@@ -448,7 +513,7 @@ async function runJob(job, cfg) {
     files: job.files.map((f) => ({ path: f.path, size: f.size, bytes: fs.existsSync(f.dest) ? fs.statSync(f.dest).size : 0 })),
     createdAt: new Date().toISOString(),
   };
-  fs.writeFileSync(path.join(job.dir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  writeJsonAtomicSync(path.join(job.dir, 'manifest.json'), manifest);
   job.status = 'done';
   job.finishedAt = Date.now();
   persistJobs();
@@ -490,7 +555,7 @@ export function clearFinishedJobs() {
   return { removed };
 }
 
-function insideAny(roots, p) {
+export function insideAny(roots, p) {
   const t = path.resolve(p);
   return roots.some((root) => {
     const b = path.resolve(root);
@@ -498,7 +563,7 @@ function insideAny(roots, p) {
   });
 }
 
-function allowedRoots(cfg) {
+export function allowedRoots(cfg) {
   return [cfg.modelsDir, ...(cfg.extraModelDirs || []), ...Object.values(cfg.placements || {})]
     .filter(Boolean)
     .map((x) => path.resolve(expandHome(x)));
@@ -565,7 +630,41 @@ function ggufsIn(dir) {
 }
 
 function isGgufName(name) {
-  return /\.gguf$/i.test(name) && !/mmproj|imatrix|mtp|dspark/i.test(name);
+  return /\.gguf$/i.test(name) && !/mmproj|imatrix|mtp|dspark|projector/i.test(name);
+}
+
+function findMmprojIn(dir) {
+  for (const root of [dir, path.dirname(dir)]) {
+    try {
+      const hit = fs.readdirSync(root).find((n) => /mmproj.*\.gguf$/i.test(n));
+      if (hit) return path.join(root, hit);
+    } catch {
+      /* ignore */
+    }
+  }
+  return '';
+}
+
+// Qwen4 的第二个 GGUF 是 20B n-gram（engram / PLE）表，不能当成主模型。
+// 它和主文件同目录，按文件名排序时甚至可能排在主文件前面，所以必须按“非辅助 + 体积最大”挑。
+export function isAuxShardName(name) {
+  return /(engram|per[-_]layer|perlayer|\bple\b|n[-_]?gram|-0000[2-9]-of-)/i.test(String(name || ''));
+}
+
+export function pickMainGguf(ggufs) {
+  // Qwen4 / 普通 split 模型：优先第一个分片 `-00001-of-00002.gguf`。
+  // 文件名里的第二分片可能是 PLE/engram，不能当主模型读元数据。
+  const firstSplit = ggufs.filter((f) => /-00001-of-\d+\.gguf$/i.test(path.basename(f)));
+  if (firstSplit.length) {
+    return firstSplit.slice().sort((a, b) => {
+      try { return fs.statSync(b).size - fs.statSync(a).size; } catch { return 0; }
+    })[0];
+  }
+  const main = ggufs.filter((f) => !isAuxShardName(path.basename(f)));
+  const pool = main.length ? main : ggufs;
+  return pool.slice().sort((a, b) => {
+    try { return fs.statSync(b).size - fs.statSync(a).size; } catch { return 0; }
+  })[0];
 }
 
 export function scanModels(cfg, families) {
@@ -582,6 +681,8 @@ export function scanModels(cfg, families) {
       if (!dir) continue;
       const ggufs = ggufsIn(dir);
       if (!ggufs.length) continue;
+      const mainGguf = pickMainGguf(ggufs) || ggufs[0];
+      const shards = ggufs.filter((file) => file !== mainGguf && isAuxShardName(path.basename(file)));
       const bytes = ggufs.reduce((sum, file) => {
         try {
           return sum + fs.statSync(file).size;
@@ -595,6 +696,8 @@ export function scanModels(cfg, families) {
       } catch {
         /* no manifest yet */
       }
+      const ggufMeta = readModelMeta(mainGguf) || {};
+      const mmprojPath = findMmprojIn(dir);
       const rec = {
         familyId: f.id,
         familyName: f.name,
@@ -604,11 +707,21 @@ export function scanModels(cfg, families) {
         gb: Math.round((bytes / 1073741824) * 100) / 100,
         bytes,
         files: ggufs.length,
-        firstGguf: ggufs[0],
-        contextLength: modelContextLength(ggufs[0]),
+        firstGguf: mainGguf,
+        shards,
+        pleShards: shards,
+        mmproj: mmprojPath,
+        mmprojPath,
+        vision: Boolean(mmprojPath),
+        contextLength: Number(ggufMeta.contextLength) || modelContextLength(mainGguf),
+        chatTemplate: String(ggufMeta.chatTemplate || ''),
+        nativeName: String(ggufMeta.name || ''),
         complete: Boolean(manifest),
         source: manifest?.source || 'local',
         modelId: modelIdFor(f.id, q.id),
+        diskStream: Boolean(f.diskStream),
+        engineHint: String(f.engineHint || ''),
+        paramsB: Number(f.paramsB) || 0,
       };
       rec.capabilities = capabilitiesFor(f, q, rec);
       out.push(rec);

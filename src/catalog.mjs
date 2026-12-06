@@ -251,6 +251,38 @@ export const FAMILIES = [
       { id: 'Q6_K', label: 'Q6_K · 6-bit', bits: 6, gb: 20.91, match: 'Qwen3.5-27B-Q6_K' },
     ],
   },
+  // ---- Qwen4：2026-12-04 开源的首个 Qwen4 小尺寸 MoE；双 GGUF（模型 + 20B engram）----
+  {
+    id: 'qwen4-35b-a3b',
+    name: 'Qwen4 35B-A3B',
+    vendor: 'Qwen',
+    params: '35B-A3B（+20B engram）',
+    paramsB: 35,
+    arch: 'MoE · qwen4exp',
+    mode: 'moe',
+    tag: 'Qwen4 · 1M · 双文件',
+    tier: 1,
+    repo: 'unsloth/Qwen4-35B-A3B-GGUF',
+    sourceRepo: 'Qwen/Qwen4-35B-A3B',
+    license: 'Apache-2.0',
+    homepage: 'https://huggingface.co/Qwen/Qwen4-35B-A3B',
+    contextLength: 1048576,
+    // 这两个标记给运行时看：权重留硬盘，启动必须带 --moe 与第二个 GGUF（--ple）。
+    diskStream: true,
+    pleRequired: true,
+    engineHint: 'diskinfer',
+    note: 'Qwen4 系列首个开源模型，35B 总参 / 约 3B 激活，外加 20B n-gram 表与 2B MTP，原生 1M 上下文、原生多模态。Unsloth 每个量化都是两个 GGUF（模型 + engram），最小 IQ2_XXS 也要 23.4GB；16GB 机器只能用 diskinfer 磁盘流式 + MoE 专家快路径跑，每 token 从硬盘读一遍用到的权重，速度受硬盘限制。',
+    quants: [
+      { id: 'UD-IQ2_XXS', label: 'IQ2_XXS · 2-bit', bits: 2, gb: 23.4, match: 'UD-IQ2_XXS', note: '最小档 · 16GB 磁盘流式' },
+      { id: 'UD-Q3_K_XL', label: 'Q3_K_XL · 3-bit', bits: 3, gb: 30.9, match: 'UD-Q3_K_XL', note: '3-bit 平衡档' },
+      { id: 'UD-IQ4_XS', label: 'IQ4_XS · 4-bit', bits: 4, gb: 32.0, match: 'UD-IQ4_XS', note: '4-bit 省一点' },
+      { id: 'UD-Q4_K_XL', label: 'Q4_K_XL · 4-bit', bits: 4, gb: 36.2, match: 'UD-Q4_K_XL', note: '质量甜点' },
+      { id: 'UD-Q5_K_M', label: 'Q5_K_M · 5-bit', bits: 5, gb: 42.4, match: 'UD-Q5_K_M' },
+      { id: 'UD-Q6_K_XL', label: 'Q6_K_XL · 6-bit', bits: 6, gb: 52.2, match: 'UD-Q6_K_XL' },
+      { id: 'UD-Q8_K_XL', label: 'Q8_K_XL · 8-bit', bits: 8, gb: 62.3, match: 'UD-Q8_K_XL', note: '近无损 · 硬盘压力最大' },
+    ],
+  },
+
   {
     id: 'qwen3.5-35b-a3b',
     name: 'Qwen3.5 35B-A3B',
