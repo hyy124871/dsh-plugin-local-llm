@@ -120,6 +120,15 @@ for (const name of ['OpenAI', 'Google', 'SenseNova', 'Ming', 'Meituan', 'Microso
     throw new Error('厂商图标缺失：' + name + ' -> ' + info.logo);
   }
 }
+function imgSrcs(el, out) {
+  out = out || [];
+  if (!el) return out;
+  if (Array.isArray(el)) { el.forEach(function (x) { imgSrcs(x, out); }); return out; }
+  if (el.type === 'img' && el.props && el.props.src) out.push(String(el.props.src));
+  if (el.children) el.children.forEach(function (x) { imgSrcs(x, out); });
+  return out;
+}
+if (imgSrcs(vendorPanel, []).length < 2) throw new Error('媒体模型列表未渲染厂商图标');
 
 // W2-D4：性能页必须渲染 ngram 档位、阈值和“仅长重复文本有效”提示。
 if (!test.PerformancePage) throw new Error('PerformancePage 未导出');
