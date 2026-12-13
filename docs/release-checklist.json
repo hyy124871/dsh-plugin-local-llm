@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-13T02:37:22.425Z",
+  "at": "2026-12-13T02:52:46.723Z",
   "passed": 30,
   "skipped": 0,
   "total": 30,
@@ -8,14 +8,14 @@
       "name": "import 主入口",
       "ok": true,
       "code": 0,
-      "ms": 345,
+      "ms": 317,
       "detail": "import ok"
     },
     {
       "name": "宿主自测",
       "ok": true,
       "code": 0,
-      "ms": 6073,
+      "ms": 6948,
       "detail": "imported removed / SELFTEST PASS"
     },
     {
@@ -23,195 +23,195 @@
       "ok": true,
       "code": 0,
       "ms": 0,
-      "detail": "269ms"
+      "detail": "276ms"
     },
     {
       "name": "单元/集成 test-kv.mjs",
       "ok": true,
       "code": 0,
-      "ms": 213,
+      "ms": 188,
       "detail": "{\"checks\":6,\"kv1m\":3.5,\"kv64k\":1.8,\"fallback\":23.6,\"recommended\":\"lean\"} / KV TEST PASS"
     },
     {
       "name": "单元/集成 test-lang.mjs",
       "ok": true,
       "code": 0,
-      "ms": 151,
+      "ms": 134,
       "detail": "{\"checks\":12} / LANG TEST PASS"
     },
     {
       "name": "单元/集成 test-payload.mjs",
       "ok": true,
       "code": 0,
-      "ms": 338,
+      "ms": 279,
       "detail": "{\"checks\":37} / PAYLOAD TEST PASS"
     },
     {
       "name": "单元/集成 test-supply.mjs",
       "ok": true,
       "code": 0,
-      "ms": 235,
+      "ms": 174,
       "detail": "{\"checks\":54,\"profiles\":[\"quality:131072/5GB\",\"balanced:65536/2.1GB\",\"lean:16384/1.6GB\"],\"recommended\":\"lean\"} / SUPPLY TEST PASS"
     },
     {
       "name": "单元/集成 test-catalog-vendors.mjs",
       "ok": true,
       "code": 0,
-      "ms": 248,
+      "ms": 197,
       "detail": "CATALOG VENDORS PASS (641 checks, 44 families)"
     },
     {
       "name": "单元/集成 test-media-catalog.mjs",
       "ok": true,
       "code": 0,
-      "ms": 234,
+      "ms": 134,
       "detail": "{\"checks\":410,\"families\":19} / MEDIA CATALOG PASS"
     },
     {
       "name": "单元/集成 test-media.mjs",
       "ok": true,
       "code": 0,
-      "ms": 395,
+      "ms": 200,
       "detail": "{\"checks\":8} / MEDIA TEST PASS"
     },
     {
       "name": "单元/集成 test-codegen.mjs",
       "ok": true,
       "code": 0,
-      "ms": 237,
+      "ms": 180,
       "detail": "{\"checks\":21,\"languages\":17} / CODEGEN TEST PASS"
     },
     {
       "name": "单元/集成 test-ngram.mjs",
       "ok": true,
       "code": 0,
-      "ms": 258,
+      "ms": 192,
       "detail": "test-ngram PASS · 20 checks"
     },
     {
       "name": "单元/集成 test-privacy.mjs",
       "ok": true,
       "code": 0,
-      "ms": 1288,
+      "ms": 879,
       "detail": "  ok A10-011 默认白名单含 HF / PRIVACY PASS (80 checks)"
     },
     {
       "name": "单元/集成 test-security.mjs",
       "ok": true,
       "code": 0,
-      "ms": 265,
+      "ms": 153,
       "detail": "SECURITY PASS (55 checks)"
     },
     {
       "name": "单元/集成 test-b10.mjs",
       "ok": true,
       "code": 0,
-      "ms": 1981,
+      "ms": 2312,
       "detail": "  ok B10-017 无 debugger/eval/生产 console.log ([]) / B10 PASS (25 checks)"
     },
     {
       "name": "单元/集成 test-drivers.mjs",
       "ok": true,
       "code": 0,
-      "ms": 14129,
+      "ms": 15888,
       "detail": "DRIVERS TEST PASS (15 checks)"
     },
     {
       "name": "单元/集成 test-harness-patch.mjs",
       "ok": true,
       "code": 0,
-      "ms": 196,
+      "ms": 270,
       "detail": " / 8 checks PASS, 0 FAIL"
     },
     {
       "name": "单元/集成 test-gateway-recovery.mjs",
       "ok": true,
       "code": 0,
-      "ms": 306,
+      "ms": 356,
       "detail": "{\"checks\":37} / GATEWAY RECOVERY TEST PASS"
     },
     {
       "name": "单元/集成 test-runtime-adapters.mjs",
       "ok": true,
       "code": 0,
-      "ms": 517,
+      "ms": 596,
       "detail": "RUNTIME ADAPTERS PASS {\"stratum\":\"1.0.0-dev\",\"stratumExe\":true,\"tela\":\"D:\\\\tela-runtime\",\"args\":15}"
     },
     {
       "name": "单元/集成 test-disktui.mjs",
       "ok": true,
       "code": 0,
-      "ms": 502,
+      "ms": 561,
       "detail": "DISKTUI TEST PASS · 82 checks"
     },
     {
       "name": "集成 test-disk-runtime.mjs",
       "ok": true,
       "code": 0,
-      "ms": 8751,
-      "detail": "{\"checks\":9,\"reply\":\"我是 Qwen3.5，由阿里巴巴集团旗下的通义实验室自主研发的超大规模语言模型，具备强大的逻辑\",\"usage\":{\"completion_tokens\":24,\"prompt_tokens\":18,\"total_tokens\":42}} / DISK RUNTIME TEST PASS"
+      "ms": 9113,
+      "detail": "{\"checks\":9,\"reply\":\"我是 Qwen3.5，由阿里巴巴集团旗下的通义实验室自主研发的超大规模语言模型。\",\"usage\":{\"completion_tokens\":21,\"prompt_tokens\":18,\"total_tokens\":39}} / DISK RUNTIME TEST PASS"
     },
     {
       "name": "模块边界与循环依赖",
       "ok": true,
       "code": 0,
-      "ms": 267,
+      "ms": 209,
       "detail": "循环依赖：0 / 边界违规：0"
     },
     {
       "name": "错误码清单同步",
       "ok": true,
       "code": 0,
-      "ms": 277,
+      "ms": 205,
       "detail": "ERROR CATALOG OK"
     },
     {
       "name": "技术债清单同步",
       "ok": true,
       "code": 0,
-      "ms": 300,
+      "ms": 248,
       "detail": "TECH DEBT OK"
     },
     {
       "name": "1000 条台账同步",
       "ok": true,
       "code": 0,
-      "ms": 266,
+      "ms": 172,
       "detail": "LEDGER CHECK OK 1000 条；已完成 114，部分完成 30，未开始 856"
     },
     {
       "name": "打包清单自检",
       "ok": true,
       "code": 0,
-      "ms": 289,
+      "ms": 198,
       "detail": "实际数量：src 54 / lib 1 / scripts 77 / assets 175 / PACK MANIFEST OK"
     },
     {
       "name": "客户端兼容",
       "ok": true,
       "code": 0,
-      "ms": 262,
+      "ms": 285,
       "detail": "{\"version\":\"1.0.0-preview\",\"apiService\":false,\"mediaFamilies\":0,\"rootType\":\"div\",\"rootChildren\":5,\"budgetLevels\":3} / CLIENT COMPAT PASS"
     },
     {
       "name": "第三方许可文件",
       "ok": true,
       "code": 0,
-      "ms": 143,
+      "ms": 180,
       "detail": ""
     },
     {
       "name": "依赖漏洞扫描",
       "ok": true,
       "code": 0,
-      "ms": 222,
+      "ms": 464,
       "detail": "AUDIT PASS：无第三方运行时依赖；锁文件版本 1.0.6-Beta"
     },
     {
       "name": "回滚脚本",
       "ok": true,
       "code": 0,
-      "ms": 145,
+      "ms": 384,
       "detail": ""
     }
   ]

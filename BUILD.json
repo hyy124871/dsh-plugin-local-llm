@@ -2,14 +2,14 @@
   "name": "dsh-plugin-local-llm",
   "version": "1.0.6-Beta",
   "displayName": "本地模型 · 1.0.6 Beta",
-  "builtAt": "2026-12-13T02:38:19.524Z",
-  "commit": "33ea1f0b53c1714d713e13cbe23582e68b618252-local",
+  "builtAt": "2026-12-13T02:50:21.402Z",
+  "commit": "25c6f1a0466eae7ff06c5133ce58ce998f564d73-local",
   "withRuntime": true,
   "runtimeMode": "full",
   "entry": "src/index.mjs",
   "srcFiles": 54,
   "runtimeFiles": 167,
-  "totalFiles": 364,
+  "totalFiles": 365,
   "node": "v22.23.2",
   "platform": "win32",
   "arch": "x64",
@@ -1090,6 +1090,11 @@
       "sha256": "acfd27b1fc3048d49e58d282e3bf6d3d8f335dfc5902a323e62594430c6c786f"
     },
     {
+      "path": "docs/iteration/2026-12-13-bugfix.md",
+      "bytes": 3550,
+      "sha256": "89d78258197ef432ae957400025d88bcb852cb60b5729215d8cddc4619257ea9"
+    },
+    {
       "path": "docs/iteration/2026-12-13-prefill.md",
       "bytes": 7856,
       "sha256": "d19b427753ab1af6c450c813a247c45a94a70a8cfc736022764b69d5ce17c44f"
@@ -1151,8 +1156,8 @@
     },
     {
       "path": "lib/client.js",
-      "bytes": 557506,
-      "sha256": "bdb6ac93c0dfc05af9184da9b4d8fc63eaf47f0064b7ab4534997dccdfe2d293"
+      "bytes": 557748,
+      "sha256": "5e6edb39aea60efce6adf9144cf379d3032575e67945a021ac076fa2a2a6c0c7"
     },
     {
       "path": "LICENSE",
@@ -1176,8 +1181,8 @@
     },
     {
       "path": "RELEASE_NOTES.md",
-      "bytes": 13866,
-      "sha256": "ad9c3c1f982c065b0c181a65e9aa8e65ccec3b94f02dd6783be8bb6784b16d89"
+      "bytes": 14156,
+      "sha256": "8d39b954603431649decac24e91b40d4b3766d1030d6782a6e7811d68244d922"
     },
     {
       "path": "scripts/audit-deps.mjs",
@@ -1361,8 +1366,8 @@
     },
     {
       "path": "scripts/test-client-compat.mjs",
-      "bytes": 18347,
-      "sha256": "5e1c15aa41463be3de96ecbbfa3a0cfda8ec83e58fdb4288acfed664718f7119"
+      "bytes": 18782,
+      "sha256": "5412717acb2cb84dabfd87d35868b9c5b04f57981e7b2c38214d368f6256193b"
     },
     {
       "path": "scripts/test-codegen.mjs",
