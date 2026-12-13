@@ -2,6 +2,10 @@
 
 1.0.6 的 Bug 审查修复版。审查确认 11 个问题（4 个高严重度），这一版逐条落地并补了回归测试；因为改到了只读模式、驱动安装、首 token 预算等核心路径，先以 **Beta** 发布，建议装完先跑 `node scripts/release-check.mjs`。
 
+## 界面
+
+- 补齐 OpenAI、Google、SenseNova、Ming（蚂蚁百灵）、美团 LongCat、Microsoft、Stability AI 的官方厂商标识，统一处理成 128×128 透明 PNG 并内嵌，模型列表不再出现首字母占位块；媒体页 `Tencent` 统一映射到混元图标。
+
 ## 修复
 
 - **BUG-01 只读模式失效（P0）**：`WRITE_ACTIONS` 黑名单与真实 `action()` 对不上（24 条里 10 条不存在），只拦住 14 个动作。改成 `READ_ACTIONS` 白名单 + 默认拒绝；回归测试直接扫描 `service.mjs` 的 154 个真实 case，凡不在白名单必须被拦。
