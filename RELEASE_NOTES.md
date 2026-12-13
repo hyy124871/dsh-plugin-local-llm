@@ -6,6 +6,27 @@
 
 - 补齐 OpenAI、Google、SenseNova、Ming（蚂蚁百灵）、美团 LongCat、Microsoft、Stability AI 的官方厂商标识，统一处理成 128×128 透明 PNG 并内嵌，模型列表不再出现首字母占位块；媒体页 `Tencent` 统一映射到混元图标。
 
+## 分开下载
+
+引擎不再只能下 151MB 的整包，可以按需选：
+
+| 包 | 内容 | 大小 |
+| --- | --- | ---: |
+| `...-core.zip` | 只含插件，不含任何引擎；已有引擎或准备手动装引擎时用 | 1.5MB |
+| `...-stratum.zip` | 插件 + Stratum，默认推荐；装完即可跑文本模型 | 16.8MB |
+| `...-engine-stratum.zip` | 只含 Strata / Stratum 分层 GGUF 引擎 | 15.3MB |
+| `...-engine-llamacpp-cpu.zip` | 只含 llama.cpp CPU（b12606） | 25.7MB |
+| `...-engine-llamacpp-vulkan.zip` | 只含 llama.cpp Vulkan（b12606） | 39.6MB |
+| `...-engine-sdcpp.zip` | 只含新版 sd.cpp，生图 / 生视频 | 34.7MB |
+| `...-engine-sdcpp-legacy.zip` | 只含旧版 sd.cpp，仅作兜底 | 32.3MB |
+| `...-engine-disktui.zip` | 只含 diskinfer / disktui 磁盘流式 | 2.4MB |
+| `...-with-runtime.zip` | 全部引擎一次装完 | 151.5MB |
+
+- 引擎包解压到**插件根目录**（与 `package.json` 同一层），合并 `assets` 目录即可；包内 `ENGINE-README.txt` 写了目标路径。
+- `core` / `stratum` 是完整插件包，直接按原来的安装方式解压。
+- `SHA256SUMS.txt` 里是以上所有包的校验值。
+- Magnitude、Tela、FFmpeg 没有内置二进制：Magnitude/Tela 需要你提供安装包，FFmpeg 走驱动页在线下载，因此没有单独的离线包。
+
 ## 修复
 
 - **BUG-01 只读模式失效（P0）**：`WRITE_ACTIONS` 黑名单与真实 `action()` 对不上（24 条里 10 条不存在），只拦住 14 个动作。改成 `READ_ACTIONS` 白名单 + 默认拒绝；回归测试直接扫描 `service.mjs` 的 154 个真实 case，凡不在白名单必须被拦。

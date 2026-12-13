@@ -2,14 +2,14 @@
   "name": "dsh-plugin-local-llm",
   "version": "1.0.6-Beta",
   "displayName": "本地模型 · 1.0.6 Beta",
-  "builtAt": "2026-12-13T02:59:08.830Z",
-  "commit": "25d96f1d19e0cb3d3054d82c6d0243a92badee53-local",
+  "builtAt": "2026-12-13T03:13:21.327Z",
+  "commit": "cfbb8240118bd1b48e1790a3970340808c40faab-local",
   "withRuntime": true,
   "runtimeMode": "full",
   "entry": "src/index.mjs",
   "srcFiles": 54,
   "runtimeFiles": 167,
-  "totalFiles": 366,
+  "totalFiles": 367,
   "node": "v22.23.2",
   "platform": "win32",
   "arch": "x64",
@@ -891,8 +891,8 @@
     },
     {
       "path": "CHANGELOG.md",
-      "bytes": 6797,
-      "sha256": "184f07f59cd6170501638ce0061dbd69a78ebd46cf1d9d131a5b3751f0a25fe5"
+      "bytes": 7038,
+      "sha256": "025df66962bdb03547c6699fd6fdd21e19ed69a1a4eb959081d50ff46a4ba22b"
     },
     {
       "path": "cordis.patch.yml",
@@ -971,8 +971,8 @@
     },
     {
       "path": "docs/DRIVERS.md",
-      "bytes": 3339,
-      "sha256": "9d80c483c63c9ffb37eaf8a70273c0af200640764ec41a310e75d7def2d6c5ba"
+      "bytes": 4203,
+      "sha256": "4747addc17b8ef3e3ad9d79d0b40f1cd411414ca305fbf21c771a0af0c7c9f00"
     },
     {
       "path": "docs/error-codes.md",
@@ -1091,8 +1091,8 @@
     },
     {
       "path": "docs/iteration/2026-12-13-bugfix.md",
-      "bytes": 3550,
-      "sha256": "89d78258197ef432ae957400025d88bcb852cb60b5729215d8cddc4619257ea9"
+      "bytes": 4159,
+      "sha256": "3ff14cb3765d60ae51e660bc2a50a85c69d8b2445eec944fc2f983a089338594"
     },
     {
       "path": "docs/iteration/2026-12-13-prefill.md",
@@ -1121,13 +1121,13 @@
     },
     {
       "path": "docs/release-checklist.json",
-      "bytes": 5588,
-      "sha256": "09e2bb19dc8015d1b97a4812d381e36c761b656d093ff0c7f69e1d5cc4f49935"
+      "bytes": 5611,
+      "sha256": "d2fb96bfff05319cde986e5206fd9ac90a4960be9e75ab196bf45b834dca4e34"
     },
     {
       "path": "docs/release-checklist.md",
-      "bytes": 3638,
-      "sha256": "2a6ffa7712e28d9c97c5effeac327481ba0ea0fe0f00983bebdc5193908e5cf8"
+      "bytes": 3661,
+      "sha256": "7062b12a2c6a502b8c890f123a9630b7d882e8ed276ee814cb2b90fe6b010cbc"
     },
     {
       "path": "docs/tech-debt.md",
@@ -1181,13 +1181,13 @@
     },
     {
       "path": "README.md",
-      "bytes": 19668,
-      "sha256": "5c8c2bddc17e9173412eb03884f5c69d4b3348056a89d79888f4e1f70cb7632d"
+      "bytes": 20741,
+      "sha256": "f4583eff2e4a807a4a383ef4079aef31dca86ac74e955ca4c3da55d54c74ccf2"
     },
     {
       "path": "RELEASE_NOTES.md",
-      "bytes": 14156,
-      "sha256": "8d39b954603431649decac24e91b40d4b3766d1030d6782a6e7811d68244d922"
+      "bytes": 15509,
+      "sha256": "acbfbce5cb72115613b704def65f9271038140ccb95923b47f00a751347a7469"
     },
     {
       "path": "scripts/audit-deps.mjs",
@@ -1253,6 +1253,11 @@
       "path": "scripts/lib/eng-tools.mjs",
       "bytes": 6678,
       "sha256": "76586907413e256dc54a6cb60e3222711509d155bb47002e70abdb33fbec72ad"
+    },
+    {
+      "path": "scripts/pack-engines.mjs",
+      "bytes": 6610,
+      "sha256": "7821c9f50d51d77bf59701bdfdb2efc072d783ffede0163ab8ee209f8832db35"
     },
     {
       "path": "scripts/pack.mjs",

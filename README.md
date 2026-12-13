@@ -73,6 +73,26 @@
 - 装好后到「运行设置 → 速度与内存 → 运行引擎选择」切换文本引擎；媒体引擎在生成时自动使用。
 - Magnitude 目前只完成安装与状态检测，还没有接成可选推理引擎；Tela 仍是外部运行时，增量升级包如果缺 `app/server.py` 会被拒绝。
 
+### 离线引擎包（按引擎分开下载）
+
+从 1.0.6-Beta 起，Release 里除了整包，还按引擎拆成独立 zip：
+
+| 包 | 内容 | 大小 |
+| --- | --- | ---: |
+| `core` | 只含插件，不含引擎 | 1.5MB |
+| `stratum` | 插件 + Stratum，默认推荐 | 16.8MB |
+| `engine-stratum` | Strata / Stratum 分层 GGUF | 15.3MB |
+| `engine-llamacpp-cpu` | llama.cpp CPU（b12606） | 25.7MB |
+| `engine-llamacpp-vulkan` | llama.cpp Vulkan（b12606） | 39.6MB |
+| `engine-sdcpp` | 新版 sd.cpp（生图 / 生视频） | 34.7MB |
+| `engine-sdcpp-legacy` | 旧版 sd.cpp（兜底） | 32.3MB |
+| `engine-disktui` | diskinfer / disktui 磁盘流式 | 2.4MB |
+| `with-runtime` | 全部引擎 | 151.5MB |
+
+- 引擎包解压到插件根目录（与 `package.json` 同一层），合并 `assets/runtime/...`；包内 `ENGINE-README.txt` 写了具体目标路径。
+- `core` / `stratum` 是完整插件包，按原安装方式解压。
+- Magnitude、Tela 需要你提供安装包，FFmpeg 走驱动页在线下载，所以没有内置离线包。
+
 ### 可替换运行时（1.0.6-Beta 起）
 
 **Stratum 分层 GGUF（文本）**

@@ -13,6 +13,23 @@
 | FFmpeg | 视频合成 / 抽音轨 | 不带 | 点「下载 / 修复」 |
 | Tela | MiniMax-H3 视频 | 不带 | 粘贴 zip 链接或选本地 zip；目录需含 `app/server.py` + `engine/tela.exe` |
 
+## 离线引擎包
+
+Release 里按引擎拆了独立 zip，解压到**插件根目录**（与 `package.json` 同一层）合并 `assets` 即可：
+
+| 包 | 目标目录 |
+| --- | --- |
+| `engine-stratum.zip` | `assets/runtime/stratum` |
+| `engine-llamacpp-cpu.zip` | `assets/runtime/win-cpu` |
+| `engine-llamacpp-vulkan.zip` | `assets/runtime/win-vulkan` |
+| `engine-sdcpp.zip` | `assets/runtime/media/sd` |
+| `engine-sdcpp-legacy.zip` | `assets/runtime/media/sd-legacy` |
+| `engine-disktui.zip` | `assets/runtime/diskinfer` |
+
+- `core.zip` 只含插件不含引擎；`stratum.zip` 是插件 + Stratum 默认包；`with-runtime.zip` 是全部引擎整包。
+- 每个引擎包内的 `ENGINE-README.txt` 有目标路径和适用场景。
+- Magnitude、Tela 没有内置二进制，仍需在驱动页粘贴链接或选本地 zip；FFmpeg 走驱动页在线下载。
+
 ## 安装位置
 
 - 全部落在 `%USERPROFILE%\.dsh\local-llm\runtime\`。

@@ -9,6 +9,10 @@
 - 厂商图标补齐：OpenAI、Google、SenseNova、Ming（蚂蚁百灵）、美团 LongCat、Microsoft、Stability AI 全部换成官方标识的 128×128 透明 PNG 并内嵌进 `lib/client.js`，不再退化成首字母色块；媒体页的 `Tencent` 统一映射到混元图标。
 - 客户端兼容测试新增图标回归：目录/媒体页用到的厂商必须命中内嵌 PNG。
 
+### 打包
+
+- 新增 `scripts/pack-engines.mjs`，把 Stratum、llama.cpp CPU/Vulkan、sd.cpp 新版/旧版、diskinfer 拆成独立离线包；Release 同时提供 core、stratum 默认包和全部引擎整包，并附 `SHA256SUMS.txt`。
+
 ### 修复
 
 - 只读模式改为 `READ_ACTIONS` 白名单 + 默认拒绝；补扫真实 154 个 `action()` case 的回归测试，修掉 `privacyCleanCache`、`apiServiceCreateKey`、`kvClear`、`setEngine` 等在只读模式下仍能执行的问题。
