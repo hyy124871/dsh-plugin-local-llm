@@ -29,12 +29,17 @@ const ENGINE_ALIASES = new Map([
   ['disk-infer', 'diskinfer'],
   ['disk', 'diskinfer'],
   ['disktui', 'diskinfer'],
+  ['stratum', 'stratum'],
+  ['stratum-gguf', 'stratum'],
+  ['strat', 'stratum'],
 ]);
 
 export function normalizeEngine(value) {
   const key = String(value || '').trim().toLowerCase();
   if (ENGINE_ALIASES.has(key)) return ENGINE_ALIASES.get(key);
-  return key.startsWith('disk') ? 'diskinfer' : 'llamacpp';
+  if (key.startsWith('disk')) return 'diskinfer';
+  if (key.startsWith('stratum') || key === 'strat') return 'stratum';
+  return 'llamacpp';
 }
 
 export function isDiskinferExe(p) {
@@ -394,5 +399,7 @@ export async function probeDiskinfer({
 }
 
 export function engineLabel(engine) {
-  return normalizeEngine(engine) === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : 'llama.cpp';
+  const normalized = normalizeEngine(engine);
+  if (normalized === 'stratum') return 'Stratum 1.0.0-dev';
+  return normalized === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : 'llama.cpp';
 }

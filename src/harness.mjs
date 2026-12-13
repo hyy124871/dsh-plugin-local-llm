@@ -122,9 +122,33 @@ function localLimits(cfg) {
 
 // 顶层 compaction 兜底取所有本地模型里最小的输出预算，避免 Q8 小窗口被
 // 256K 模型的 32K completion 预留挤成负预算；每个模型自己的 policy 仍然用各自上限。
+function modelOutputLimit(m, fallback = 1024) {
+  const explicit = Number(m && m.maxTokens) || 0;
+  if (explicit > 0) return Math.max(64, Math.min(32768, explicit));
+  return outputLimitFor((m && (m.contextWindow || m.ctx)) || fallback);
+}
+
 function topOutputLimit(models, fallback = 1024) {
   if (!models || !models.length) return Math.min(4096, fallback);
-  return Math.min(...models.map((m) => outputLimitFor(m.contextWindow || m.ctx || fallback)));
+  return Math.min(...models.map((m) => modelOutputLimit(m, fallback)));
+}
+
+/** 媒体模型也要有逐模型压缩策略，否则切到 local-media-image 会退回 Harness 的 65536 headroom 默认值。 */
+function mediaCompactionModels(cfg) {
+  return mediaProviderModels(cfg).map((m) => ({
+    modelId: m.id,
+    contextWindow: m.contextWindow || 32768,
+    maxTokens: Number(m.maxTokens) || 512,
+    media: true,
+  }));
+}
+
+function compactionModels(models, cfg) {
+  const text = (models || []).filter((m) => m && (m.modelId || m.id)).map((m) => ({
+    ...m,
+    modelId: m.modelId || m.id,
+  }));
+  return text.concat(mediaCompactionModels(cfg));
 }
 
 function mediaProviderModels(cfg) {
@@ -221,7 +245,7 @@ function compactionPatchBlock(models, policy) {
       '        model: ' + m.modelId,
       '        thresholdRatio: ' + policy.thresholdRatio,
       '        headroomTokens: ' + policy.headroom,
-      '        maxTokens: ' + outputLimitFor(m.contextWindow || policy.ctx),
+      '        maxTokens: ' + modelOutputLimit(m, policy.ctx),
       '        retainTokens: ' + policy.retain,
       '        summarizationProvider: ' + PROVIDER_ID,
       '        summarizationModel: ' + m.modelId,
@@ -253,7 +277,7 @@ function hasCompactionPatch(models, policy) {
   if (!block.includes('maxTokens: ' + topOutputLimit(models, policy.maxTokens))) return false;
   const modelLine = (id) => new RegExp('^[ \\t]+model: ' + String(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\t]*$', 'm');
   return models.every((m) => modelLine(m.modelId).test(block)
-    && block.includes('maxTokens: ' + outputLimitFor(m.contextWindow || policy.ctx)));
+    && block.includes('maxTokens: ' + modelOutputLimit(m, policy.ctx)));
 }
 
 /** BUG-5 fixture：独立测试按行精确匹配，避免 `local-qwen3.5-2b` 误命中 `local-qwen3.5`。 */
@@ -374,7 +398,7 @@ async function syncPresetCompaction(cfg, models) {
     model: String(m.modelId),
     thresholdRatio: policy.thresholdRatio,
     headroomTokens: policy.headroom,
-    maxTokens: outputLimitFor(m.contextWindow || policy.ctx),
+    maxTokens: modelOutputLimit(m, policy.ctx),
     retainTokens: policy.retain,
     summarizationProvider: PROVIDER_ID,
     summarizationModel: String(m.modelId),
@@ -420,7 +444,7 @@ async function syncCompactionPolicy(cfg, models) {
     model: String(m.modelId),
     thresholdRatio,
     headroomTokens: headroom,
-    maxTokens: outputLimitFor(m.contextWindow || cfg.runtime.ctx),
+    maxTokens: modelOutputLimit(m, cfg.runtime.ctx),
     retainTokens: retain,
     summarizationProvider: PROVIDER_ID,
     summarizationModel: String(m.modelId),
@@ -471,7 +495,7 @@ async function syncProviderInner(cfg, models, opts = {}) {
       });
     }
     try {
-      await syncCompactionPolicy(cfg, []);
+      await syncCompactionPolicy(cfg, mediaCompactionModels(cfg));
     } catch (e) {
       logHarnessError('compaction-cleanup', e);
     }
@@ -513,7 +537,7 @@ async function syncProviderInner(cfg, models, opts = {}) {
   if (!opts.force && cfg.harness.lastFingerprint === fingerprint) {
     // provider 没变时仍然补齐压缩策略，修复升级后旧 profile 只有 provider、没有 modelPolicies 的情况。
     try {
-      const synced = await syncCompactionPolicy(cfg, modelsWithCtx);
+      const synced = await syncCompactionPolicy(cfg, compactionModels(modelsWithCtx, cfg));
       if (!synced || synced.skipped) throw new Error('压缩策略同步未完成，稍后重试');
       return { ok: true, configured: true, models: modelsWithCtx.length + mediaModels.length, baseURL, unchanged: true, compaction: synced };
     } catch (e) {
@@ -525,7 +549,7 @@ async function syncProviderInner(cfg, models, opts = {}) {
   // 反过来的话，用户在策略生效前切换模型就会命中默认 65536 headroom。
   let compacted;
   try {
-    compacted = await syncCompactionPolicy(cfg, modelsWithCtx);
+    compacted = await syncCompactionPolicy(cfg, compactionModels(modelsWithCtx, cfg));
   } catch (e) {
     logHarnessError('compaction-sync', e);
     throw e;
@@ -670,3 +694,5 @@ export function harnessHint(status) {
   if (status.isLocalDefault) return `已作为默认模型（${status.defaultReasoningEffort}）`;
   return '已接入，可在官方模型下拉中选择';
 }
+
+export const __test = { modelOutputLimit, mediaCompactionModels, compactionModels };

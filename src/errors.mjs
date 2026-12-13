@@ -52,6 +52,26 @@ export const ERROR_CODES = {
     retryable: true,
     suggestion: '网关转发失败：查看 logs/requests.jsonl 或重启网关。',
   },
+  READ_ONLY: {
+    http: 403,
+    retryable: false,
+    suggestion: '只读模式已开启：先关闭只读模式，再执行写入 / 下载 / 启动操作。',
+  },
+  SENSITIVE_BLOCKED: {
+    http: 400,
+    retryable: false,
+    suggestion: '输入命中敏感词过滤：请修改措辞，或由管理员调整敏感词表后再试。',
+  },
+  MINOR_BLOCKED: {
+    http: 403,
+    retryable: false,
+    suggestion: '未成年人模式下已拦截图片/视频/音频生成；关闭该模式后再使用生成能力。',
+  },
+  CONFIRM_REQUIRED: {
+    http: 400,
+    retryable: false,
+    suggestion: '该操作需要输入确认词；请按返回的 phrase 原文输入后再试。',
+  },
 };
 
 export function localError(code, message, extra = {}) {
@@ -74,6 +94,31 @@ function textOf(error) {
   return String(error?.message || error?.stack || error || '');
 }
 
+function memoryGB(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : undefined;
+}
+
+/** 从 llama.cpp 的分配失败文本里提取“这次要多少显存/内存”。 */
+function parseNeedGB(text) {
+  const m = String(text || '').match(/(?:failed to allocate|allocating|need(?:ed|s)?|required?|request(?:ed|ing)?)[^\d]{0,32}(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)/i);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return undefined;
+  return memoryGB(/g/i.test(m[2]) ? n : n / 1024);
+}
+
+function oomExtra(text, context = {}) {
+  const extra = {};
+  const needGB = memoryGB(context.needGB) ?? parseNeedGB(text);
+  const haveGB = memoryGB(context.haveGB) ?? memoryGB(context.availableGB)
+    ?? memoryGB(context.vramGB) ?? memoryGB(context.freeGB);
+  if (needGB !== undefined) extra.needGB = needGB;
+  if (haveGB !== undefined) extra.haveGB = haveGB;
+  if (context.stage) extra.stage = String(context.stage);
+  return extra;
+}
+
 /** 把上游 HTTP / fetch / llama.cpp 文本归类为统一错误码。 */
 export function classifyUpstream(error, context = {}) {
   const text = textOf(error);
@@ -83,8 +128,11 @@ export function classifyUpstream(error, context = {}) {
   if (status === 400 && OVERFLOW.test(text)) {
     return localError('CTX_OVERFLOW', '上下文超出本地模型窗口：' + text.slice(0, 180), { upstreamStatus: status });
   }
-  if (/out of memory|oom|failed to allocate|cuda error|vram|显存不足|内存不足/i.test(text)) {
-    return localError('LOCAL_OOM', '本地显存/内存不足：' + text.slice(0, 180), { upstreamStatus: status || undefined });
+  if (/out of memory|oom|failed to allocate|cuda error|vram|显存不足|内存不足|outofdevicememory|device memory allocation/i.test(text)) {
+    return localError('LOCAL_OOM', '本地显存/内存不足：' + text.slice(0, 180), {
+      upstreamStatus: status || undefined,
+      ...oomExtra(text, context),
+    });
   }
   // 超时判定必须先于泛化的 context/overflow：很多超时文本里也带 "context"，
   // 先判 context 会把 504 误报成 CTX_OVERFLOW。

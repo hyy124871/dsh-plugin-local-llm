@@ -25,7 +25,22 @@ import {
   describeDiskArgs,
   DISKINFER_VERSION,
 } from './diskinfer.mjs';
+import {
+  detectStratum,
+  buildStratumArgs,
+  stratumSupportsModel,
+  probeStratum,
+  stratumReady,
+  stratumEnv,
+  stratumLabel,
+} from './stratum.mjs';
 import { resolveContextView } from './context.mjs';
+import { resolveFitPlan, summarizeMemory, DEFAULT_RUNTIME_CTX } from './fit.mjs';
+import { resolveParallelPlan, parallelArgs } from './parallel.mjs';
+import { resolveCheckpointPlan, checkpointArgs, isSlidingWindowModel } from './checkpoints.mjs';
+import { attachServerState, transitionServer } from './server-state.mjs';
+import { classifyUpstream } from './errors.mjs';
+import { normalizeNgramConfig, modelParamsB } from './spec.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_ROOT = path.join(DATA_DIR, 'runtime');
@@ -48,11 +63,11 @@ let runtimeJob = null;
 let stopping = false;
 const ggufMetaCache = new Map();
 let lifecycle = Promise.resolve();
-let server = {
+let server = attachServerState({
   status: 'stopped', port: null, modelPath: '', modelName: '', modelId: '',
   pid: null, startedAt: null, error: null, logTail: [], adopted: false,
   ctx: null, ngl: null, threads: null, backend: '', reasoningEffort: '', params: null,
-};
+}, 'server');
 let proc = null;
 const warmedPorts = new Set();
 const SERVER_FILE = path.join(DATA_DIR, 'server.json');
@@ -878,7 +893,7 @@ export async function warmupServer(port, cfg, timeoutMs = 8000) {
         n_predict: 1,
         temperature: 0,
         ignore_eos: true,
-        cache_prompt: true,
+        cache_prompt: false,
         stream: false,
       }),
       signal: ctrl.signal,
@@ -928,16 +943,61 @@ function pushLog(line) {
 async function waitReady(port, timeoutSec, candidate = server) {
   const started = Date.now();
   const deadline = started + timeoutSec * 1000;
+  const cfg = loadConfig();
+  candidate.status = 'starting';
+  let nextPropsAt = 0;
   while (Date.now() < deadline) {
     if (candidate.status === 'error' || candidate.status === 'stopped') return false;
     const h = candidate.engine === 'diskinfer'
       ? await diskReady(port, 1800)
       : await health(port, 1800);
-    if (h.ok) return true;
+    // B1-009：端口能连、/health 通过还不够；llama.cpp 必须 /props 成功且
+    // total_slots > 0 才算就绪，避免“端口通了但请求 503”。
+    if (h.ok && candidate.engine !== 'diskinfer') {
+      if (Date.now() >= nextPropsAt) {
+        const probe = await probeLlamaServer({
+          port,
+          apiKey: cfg.apiKey,
+          modelId: candidate.modelId,
+          modelPath: candidate.modelPath,
+          baseCapabilities: candidate.capabilities || {},
+          useCache: false,
+          timeoutMs: 1800,
+        }).catch((e) => ({ ok: false, reason: 'network', error: e?.message || 'probe failed', totalSlots: 0 }));
+        const slots = Number(probe.totalSlots) || 0;
+        if (probe.ok && slots > 0) {
+          candidate.readiness = {
+            state: 'ready',
+            at: new Date().toISOString(),
+            source: '/props',
+            totalSlots: slots,
+            nCtx: Number(probe.nCtx) || 0,
+          };
+          candidate.probe = probe;
+          return true;
+        }
+        candidate.readiness = {
+          state: 'starting',
+          at: new Date().toISOString(),
+          source: '/props',
+          reason: probe.reason || (probe.ok ? 'total_slots=0' : 'probe-failed'),
+        };
+        nextPropsAt = Date.now() + 1000;
+      }
+    } else if (h.ok) {
+      candidate.readiness = { state: 'ready', at: new Date().toISOString(), source: 'diskinfer', totalSlots: 1 };
+      return true;
+    }
     // 前 15 秒用 250ms 快探，模型一就绪就立刻返回；之后退到 1s，避免长时间空转。
     const age = Date.now() - started;
     await new Promise((r) => setTimeout(r, age < 15000 ? 250 : 1000));
   }
+  candidate.readiness = {
+    state: 'starting',
+    at: new Date().toISOString(),
+    source: '/props',
+    reason: 'timeout',
+  };
   return false;
 }
 
@@ -1184,22 +1244,42 @@ function findMmproj(modelPath, cfg) {
   return '';
 }
 
+// server.json 会用于面板回显；启动参数里的鉴权值不能落盘成明文。
+function redactLaunchArgs(args) {
+  const out = [];
+  for (let i = 0; i < (args || []).length; i += 1) {
+    const a = String(args[i]);
+    if (a === '--api-key' || a === '--hf-token' || a === '--token') { out.push(a, '***'); i += 1; continue; }
+    if (/^--(?:api-key|hf-token|token)=/i.test(a)) { out.push(a.split('=')[0] + '=***'); continue; }
+    out.push(a);
+  }
+  return out;
+}
+
 function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = threads) {
+  const fitOn = opts.fit?.mode === 'on';
   const args = [
     '-m', model.path,
     '--host', '127.0.0.1',
     '--port', String(port),
-    '-c', String(opts.ctx),
     '-t', String(threads),
     '--threads-batch', String(threadsBatch),
     '--alias', alias,
     '--api-key', cfg.apiKey || 'llm-local',
     '--jinja',
     '--reasoning-format', 'deepseek',
-    '--parallel', String(Number(cfg.runtime.parallel) || 1),
   ];
+  // W2-D2：并发槽位由 parallel 策略决定；手工 --parallel 时不重复追加。
+  const parallelPlan = opts.parallel || { parallel: 1, source: 'default', kvUnified: false, args: [] };
+  args.push(...parallelArgs(parallelPlan));
+  // W2-D3：滑窗模型（Spark 系）默认保留 8 个上下文检查点；普通模型不追加。
+  const checkpointPlan = opts.checkpoints || { checkpoints: 0, source: 'default', args: [] };
+  args.push(...checkpointArgs(checkpointPlan));
+  // fit on 时由 llama.cpp 自己决定 ctx 与 offload 层数；再传 -c/-ngl 会变成两套逻辑打架。
+  if (!fitOn) args.push('-c', String(opts.ctx));
+  if (Array.isArray(opts.fit?.args) && opts.fit.args.length) args.push(...opts.fit.args);
   const ngl = Number(opts.ngl);
-  if (Number.isFinite(ngl) && ngl >= 0) args.push('-ngl', String(ngl));
+  if (!fitOn && Number.isFinite(ngl) && ngl >= 0) args.push('-ngl', String(ngl));
   const fa = cfg.runtime.flashAttn || 'auto';
   if (fa !== 'auto') args.push('--flash-attn', fa);
   else args.push('--flash-attn', 'auto');
@@ -1217,8 +1297,17 @@ function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = thread
   // 打开 /metrics，供网关 /metrics 代理；没有这个开关时服务端返回 501。
   args.push('--metrics');
   // 多轮对话把已算过的 KV 前缀复用起来；chunk 太小反而增加查找开销，256 是这几档小模型的折中。
+  // BUG-10：b12606 在量化 KV（q4_0/q8_0 等）+ Vulkan 下明确禁用 cache_reuse，
+  // 传了只会让人误以为生效。只有 f16/f32 KV 才追加；跳过的原因带回状态面板。
   const cacheReuse = Number(cfg.runtime.cacheReuse ?? 256);
-  if (Number.isFinite(cacheReuse) && cacheReuse > 0) args.push('--cache-reuse', String(Math.floor(cacheReuse)));
+  const cacheReuseSupported = cacheReuseSupportedKv(kv);
+  if (Number.isFinite(cacheReuse) && cacheReuse > 0) {
+    if (cacheReuseSupported) args.push('--cache-reuse', String(Math.floor(cacheReuse)));
+    else {
+      opts._notes = Array.isArray(opts._notes) ? opts._notes : [];
+      opts._notes.push(`当前 KV 缓存为 ${kv}，llama.cpp 会禁用 --cache-reuse；已跳过该参数（prefill 吞吐约 137–176 tok/s）`);
+    }
+  }
   // 限制 host 端 prompt cache 上限，避免长上下文时又悄悄吃掉几百 MB～几 GB 内存。
   const cacheRam = Number(cfg.runtime.cacheRam ?? 512);
   if (Number.isFinite(cacheRam) && cacheRam > 0) args.push('--cache-ram', String(Math.floor(cacheRam)));
@@ -1239,6 +1328,12 @@ function buildArgs(cfg, model, port, opts, threads, alias, threadsBatch = thread
   if (effort === 'off') args.push('--reasoning', 'off');
   args.push(...safeExtraArgs(cfg.runtime.extraArgs));
   return args;
+}
+
+/** llama.cpp 的 --cache-reuse 需要未量化的 K/V；量化 KV 下会直接被禁用。 */
+export function cacheReuseSupportedKv(kv = 'f16') {
+  const t = String(kv || '').toLowerCase();
+  return t === 'f16' || t === 'f32';
 }
 
 // 用户 extraArgs 只能做“增量调参”，不能覆盖插件自己算好的监听地址、鉴权、模型路径与别名。
@@ -1309,8 +1404,224 @@ function readTail(file, bytes = 16 * 1024) {
   }
 }
 
+/** Stratum 分支：OpenAI 兼容服务 + 分层 GGUF；没有 /props，也没有 llama 的 fit/checkpoints。 */
+async function startStratumServer(cfg, model, opts = {}) {
+  if (!model || !model.path || !fs.existsSync(model.path)) throw new Error('模型文件不存在：' + (model?.path || '(空)'));
+  const rt = detectStratum(cfg);
+  if (!rt.installed) {
+    throw new Error('还没找到 Stratum：在面板「运行引擎」里填写 stratum-server.exe 路径，或把构建产物放到 assets/runtime/stratum/win-x64');
+  }
+  const previous = (server.status === 'running' || server.status === 'starting' || server.status === 'loading') ? server : null;
+  if (previous) await stopServerInner();
+
+  let port = Number(opts.port || cfg.runtime?.port || 18080);
+  const reserved = new Set([
+    18081, 18082,
+    Number(cfg.gateway?.port) || 0,
+    Number(cfg.apiService?.port) || 0,
+  ].filter(Boolean));
+  let chosen = 0;
+  for (let i = 0; i < 21; i += 1) {
+    if (!reserved.has(port + i) && await portFree(port + i)) { chosen = port + i; break; }
+  }
+  if (!chosen) throw new Error(`端口 ${port}~${port + 20} 都被占用了`);
+  port = chosen;
+
+  const nativeCtx = Number(model.contextLength || model.nativeContextLength || model.ctx) || 0;
+  let ctx = Number(opts.ctx)
+    || Number((cfg.runtime?.modelSettings || {})[model.modelId]?.ctx)
+    || Number(cfg.runtime?.ctx)
+    || 4096;
+  if (nativeCtx > 0) ctx = Math.min(ctx, nativeCtx);
+  ctx = Math.max(512, Math.min(1048576, Math.round(ctx)));
+  const parallel = Math.max(1, Math.min(8, Math.round(Number(cfg.runtime?.parallel) || 1)));
+  const spec = Boolean(cfg.runtime?.speculative);
+  const alias = String(opts.alias || model.modelId || model.name || path.basename(model.path, '.gguf'));
+  const args = buildStratumArgs({ modelPath: model.path, port, ctx, parallel, spec, cfg });
+
+  ensureDir(logDir());
+  pruneServerLogs();
+  const logFile = path.join(logDir(), `stratum-${Date.now()}.log`);
+  const out = fs.createWriteStream(logFile, { flags: 'a' });
+  out.write(`# ${new Date().toISOString()}\n# ${rt.exe} ${args.map((a) => (a.includes(' ') ? JSON.stringify(a) : a)).join(' ')}\n`);
+
+  const candidate = attachServerState({
+    status: 'starting',
+    port,
+    modelPath: model.path,
+    modelName: alias,
+    modelId: model.modelId || '',
+    paramsB: modelParamsB(model),
+    specType: spec ? 'ngram-mod' : 'off',
+    args: [...args],
+    pid: null,
+    startedAt: Date.now(),
+    error: null,
+    logTail: [],
+    adopted: false,
+    ctx,
+    ctxSource: 'startup',
+    ctxRequested: ctx,
+    ctxReason: 'stratum-no-props',
+    ctxAdjusted: false,
+    nativeContextLength: nativeCtx || null,
+    ngl: null,
+    tierPlan: null,
+    fit: null,
+    fitSource: '',
+    memory: summarizeMemory(null),
+    parallel,
+    parallelRequested: parallel,
+    parallelPlan: null,
+    parallelSource: 'config',
+    totalSlots: parallel,
+    checkpoints: null,
+    checkpointsRequested: null,
+    checkpointPlan: null,
+    checkpointSource: '',
+    slidingWindow: null,
+    threads: Number(cfg.runtime?.threads) || null,
+    backend: 'stratum',
+    engine: 'stratum',
+    engineLabel: stratumLabel(),
+    reasoningEffort: cfg.runtime?.reasoningEffort || 'default',
+    logFile,
+    kvDir: '',
+    mmproj: '',
+    exe: rt.exe,
+    diskStream: false,
+    params: {
+      engine: 'stratum',
+      engineLabel: stratumLabel(),
+      ctx,
+      parallel,
+      spec,
+      kvCache: cfg.runtime?.kvCache || 'auto',
+    },
+  }, 'candidate');
+
+  const child = spawn(rt.exe, args, {
+    cwd: rt.dir,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: stratumEnv(rt),
+  });
+  candidate.pid = child.pid || null;
+  server = candidate;
+  proc = child;
+  const wire = (stream, tag) => {
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      out.write(chunk);
+      for (const line of chunk.split(/\r?\n/)) if (line.trim()) pushLog(tag + line);
+    });
+  };
+  wire(child.stdout, '');
+  wire(child.stderr, '');
+  child.on('error', (e) => {
+    candidate.status = 'error';
+    candidate.error = 'Stratum 启动失败：' + e.message;
+    pushLog('spawn error: ' + e.message);
+  });
+  child.on('exit', (code, signal) => {
+    pushLog(`Stratum 退出 code=${code} signal=${signal || ''} port=${port}`);
+    if (candidate.status === 'starting' || candidate.status === 'running') {
+      candidate.status = 'error';
+      candidate.error = `Stratum 退出（code ${code}）`;
+    }
+    if (proc === child) proc = null;
+  });
+
+  const timeoutSec = Number(opts.timeoutSec || cfg.runtime?.timeoutSec) || 120;
+  const deadline = Date.now() + timeoutSec * 1000;
+  let ready = null;
+  while (Date.now() < deadline) {
+    if (candidate.status === 'error') break;
+    const r = await stratumReady(port, 1500);
+    if (r.ok) { ready = r; break; }
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
+  if (!ready) {
+    killChild(child);
+    const tail = readTail(logFile, 16 * 1024);
+    candidate.status = 'error';
+    candidate.error = `Stratum 在 ${timeoutSec} 秒内没有就绪`;
+    throw new Error(candidate.error + (tail ? '：' + tail.slice(-300) : ''));
+  }
+
+  const probed = await probeStratum({
+    port,
+    modelId: model.modelId,
+    modelPath: model.path,
+    baseCapabilities: model.capabilities || {},
+    timeoutMs: 2500,
+  }).catch(() => null);
+  candidate.status = 'running';
+  candidate.pid = child.pid || null;
+  candidate.startedAt = candidate.startedAt || Date.now();
+  candidate.totalSlots = Number(ready.slots) || Number(probed?.totalSlots) || parallel;
+  candidate.parallel = candidate.totalSlots;
+  candidate.readiness = { state: 'ready', at: new Date().toISOString(), source: '/health', totalSlots: candidate.totalSlots, nCtx: ctx };
+  candidate.probe = probed;
+  candidate.probeSource = probed?.source || 'stratum';
+  candidate.probeReason = probed?.reason || '';
+  candidate.buildInfo = probed?.buildInfo || stratumLabel();
+  candidate.capabilities = probed?.capabilities || {
+    engine: 'stratum', source: 'stratum', supportsTools: false, toolPolicy: 'text-bridge', bridge: 'text-json',
+  };
+  candidate.supportsTools = false;
+  candidate.logTail = (candidate.logTail || []).slice(-20);
+  pushLog(`Stratum 就绪：${ready.model || alias} · ${candidate.totalSlots} 槽 · ctx ${ctx}`);
+  out.write(`# ready ${new Date().toISOString()} model=${ready.model || alias} slots=${candidate.totalSlots} ctx=${ctx}\n`);
+
+  try {
+    writeJsonAtomicSync(SERVER_FILE, {
+      pid: candidate.pid,
+      port,
+      modelPath: candidate.modelPath,
+      modelName: candidate.modelName,
+      modelId: candidate.modelId,
+      apiKey: cfg.apiKey,
+      startedAt: candidate.startedAt,
+      exe: rt.exe,
+      engine: 'stratum',
+      engineLabel: stratumLabel(),
+      ctx,
+      ctxSource: 'startup',
+      ctxRequested: ctx,
+      ctxReason: 'stratum-no-props',
+      nativeContextLength: nativeCtx || null,
+      args: redactLaunchArgs(candidate.args),
+      parallel: candidate.parallel,
+      parallelRequested: parallel,
+      totalSlots: candidate.totalSlots,
+      specType: candidate.specType,
+      supportsTools: false,
+      capabilities: candidate.capabilities,
+      buildInfo: candidate.buildInfo,
+      backend: 'stratum',
+      threads: candidate.threads,
+      hotPid: null,
+      hotPort: null,
+    });
+  } catch { /* ignore */ }
+  return candidate;
+}
+
 async function startServerInner(cfg, model, opts = {}) {
-  const previous = (server.status === 'running' || server.status === 'loading') ? server : null;
+  // 配置里显式选了 diskinfer / stratum 时优先于目录的 engineHint；
+  // 配置仍是默认 llamacpp 时，保留超大模型的 diskinfer 自动提示。
+  const configuredEngine = normalizeEngine(cfg.runtime?.engine);
+  let requestedEngine = normalizeEngine(opts.engine
+    || (configuredEngine !== 'llamacpp' ? configuredEngine : (model?.engineHint || configuredEngine || (model?.diskStream ? 'diskinfer' : ''))));
+  // Strata 只适配少数 MoE；Qwen3.8-2B 等稠密模型在 Stratum 上既慢又会触发
+  // KV 位置错乱，自动回退 llama.cpp，避免用户看到“深度求索中”几分钟或 500。
+  if (requestedEngine === 'stratum' && !stratumSupportsModel(model)) {
+    pushLog('Stratum 不适配当前模型（' + (model?.familyId || model?.name || model?.path || '未知') + '），已回退 llama.cpp');
+    requestedEngine = 'llamacpp';
+  }
+  if (requestedEngine === 'stratum') return startStratumServer(cfg, model, opts);
+  const previous = (server.status === 'running' || server.status === 'starting' || server.status === 'loading') ? server : null;
   const oldProc = proc;
   if (previous) {
     const same = server.modelPath && model?.path && path.resolve(server.modelPath) === path.resolve(model.path);
@@ -1351,6 +1662,7 @@ async function startServerInner(cfg, model, opts = {}) {
           pid: server.pid, port: server.port, modelPath: server.modelPath, modelName: server.modelName,
           modelId: server.modelId, apiKey: cfg.apiKey, startedAt: server.startedAt, exe: server.exe,
           ctx: server.ctx, ngl: server.ngl, tierPlan: server.tierPlan, threads: server.threads,
+          args: redactLaunchArgs(server.args),
           backend: server.backend, hotPid: hotServer?.pid || null, hotPort: hotServer?.port || null,
         });
       } catch { /* ignore */ }
@@ -1388,6 +1700,15 @@ async function startServerInner(cfg, model, opts = {}) {
           diskShards: server.diskShards || [], diskStream: Boolean(server.diskStream),
           hotPid: hotServer?.pid || null, hotPort: hotServer?.port || null, hotModelId: hotServer?.modelId || '',
           ctx: server.ctx, ngl: server.ngl, tierPlan: server.tierPlan, threads: server.threads,
+          args: redactLaunchArgs(server.args),
+          fit: server.fit || null, fitSource: server.fitSource || '', memory: server.memory || null,
+          parallel: server.parallel || 1, parallelRequested: server.parallelRequested || server.parallel || 1,
+          parallelPlan: server.parallelPlan || null, parallelSource: server.parallelSource || '',
+          ctxCheckpoints: server.checkpoints ?? null,
+          ctxCheckpointsRequested: server.checkpointsRequested ?? null,
+          ctxCheckpointPlan: server.checkpointPlan || null,
+          ctxCheckpointSource: server.checkpointSource || (server.checkpointPlan?.source) || '',
+          slidingWindow: server.slidingWindow ?? server.checkpointPlan?.sliding ?? null,
           ctxSource: server.ctxSource || null, ctxRequested: server.ctxRequested || null,
           ctxReason: server.ctxReason || '', ctxAdjusted: Boolean(server.ctxAdjusted),
           nativeContextLength: server.nativeContextLength || null,
@@ -1426,6 +1747,8 @@ async function startServerInner(cfg, model, opts = {}) {
   // 最后才用全局设置。这样 23GB 的 Qwen4 不会误走 llama-server 的 mmap。
   const hinted = opts.engine || model?.engineHint || (model?.diskStream ? 'diskinfer' : '');
   const engine = normalizeEngine(hinted || cfg.runtime?.engine);
+  // W2-D3：检查点只对滑窗模型有意义；GGUF 元数据在这里读一次，后面 KV/检查点共用缓存。
+  const modelMeta = readGgufMeta(model.firstGguf || model.path);
   const rt = engine === 'diskinfer' ? detectDiskinfer(cfg) : detectRuntime(cfg);
   if (!rt.installed) {
     throw new Error(engine === 'diskinfer'
@@ -1450,6 +1773,9 @@ async function startServerInner(cfg, model, opts = {}) {
   if (previous && !overlap) {
     await stopServerInner();
     // stopServerInner 后旧进程已死亡，不能再把它放进热备。
+    if (previous.status === 'running' || previous.status === 'starting' || previous.status === 'loading') {
+      transitionServer(previous, 'stopping', 'retire-before-switch');
+    }
     previous.status = 'stopped';
     previous.pid = null;
   }
@@ -1465,12 +1791,12 @@ async function startServerInner(cfg, model, opts = {}) {
     Number(hotServer?.port) || 0,
   ].filter(Boolean));
   let port = cfgPort;
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 21; i++) {
     if (!reservedPorts.has(port + i) && await portFree(port + i)) {
       port = port + i;
       break;
     }
-    if (i === 11) throw new Error(`端口 ${cfgPort}~${cfgPort + 11} 都被占用了`);
+    if (i === 20) throw new Error(`端口 ${cfgPort}~${cfgPort + 20} 都被占用了`);
   }
   const ms = (cfg.runtime.modelSettings && cfg.runtime.modelSettings[model.modelId]) || {};
   const threads = Number(ms.threads) || Number(cfg.runtime.threads) || physicalThreads();
@@ -1538,7 +1864,39 @@ async function startServerInner(cfg, model, opts = {}) {
   // 自动按 split 编号加载；这里只记录附加文件供面板展示，不额外传 --ple。
   const diskShards = engine === 'diskinfer' ? findPleShards(model) : [];
   const diskMoe = engine === 'diskinfer' && cfg.runtime.diskMoe !== false;
-  const startArgsOpts = { ctx, ngl, vramGB: plan.vramGB, cacheType: String(ms.kvCache || profileKv) };
+  // W2-D1：fit 只作用于 llama.cpp；diskinfer 有自己的 arena/KV 预算，不叠加。
+  const fitPlan = engine === 'diskinfer'
+    ? { mode: 'off', source: 'engine', reason: 'diskinfer', fitCtx: 0, fitTarget: '', args: [] }
+    : resolveFitPlan({
+        runtime: cfg.runtime,
+        modelSettings: ms,
+        extraArgs: cfg.runtime.extraArgs,
+        defaultCtx: DEFAULT_RUNTIME_CTX,
+      });
+  // W2-D2：并发槽位也走纯策略层；diskinfer 固定 1 槽，手工 --parallel 优先。
+  const parallelPlan = resolveParallelPlan({
+    runtime: cfg.runtime,
+    vramGB: plan.vramGB,
+    extraArgs: cfg.runtime.extraArgs,
+    engine,
+  });
+  // W2-D3：滑窗模型默认 8 个检查点；手工参数与 diskinfer 都有明确优先级。
+  const checkpointPlan = resolveCheckpointPlan({
+    runtime: cfg.runtime,
+    extraArgs: cfg.runtime.extraArgs,
+    meta: modelMeta,
+    model,
+    engine,
+  });
+  const startArgsOpts = {
+    ctx,
+    ngl,
+    vramGB: plan.vramGB,
+    cacheType: String(ms.kvCache || profileKv),
+    fit: fitPlan,
+    parallel: parallelPlan,
+    checkpoints: checkpointPlan,
+  };
   const args = engine === 'diskinfer'
     ? buildDiskArgs({
         modelPath: model.path,
@@ -1576,14 +1934,12 @@ async function startServerInner(cfg, model, opts = {}) {
     ]);
   } else if (specType === 'ngram-mod') {
     // ngram-mod 不需要草稿权重，靠目标模型自身的 n-gram 复用做草稿。
-    // 默认 48/64/24 对短对话几乎不命中；用配置里的低阈值提高命中率。
-    const nMin = Math.max(4, Math.min(64, Number(cfg.runtime.ngramMin) || 16));
-    const nMax = Math.max(nMin, Math.min(128, Number(cfg.runtime.ngramMax) || 32));
-    const nMatch = Math.max(4, Math.min(64, Number(cfg.runtime.ngramMatch) || 12));
+    // 默认 48/64/24 与 llama.cpp 一致；这里再收敛一次，避免配置里写入极端值。
+    const ngram = normalizeNgramConfig(cfg.runtime);
     args.push('--spec-type', 'ngram-mod');
-    args.push('--spec-ngram-mod-n-min', String(nMin));
-    args.push('--spec-ngram-mod-n-max', String(nMax));
-    args.push('--spec-ngram-mod-n-match', String(nMatch));
+    args.push('--spec-ngram-mod-n-min', String(ngram.min));
+    args.push('--spec-ngram-mod-n-max', String(ngram.max));
+    args.push('--spec-ngram-mod-n-match', String(ngram.match));
   }
   const specEnabled = Boolean(args.includes('--spec-type'));
 
@@ -1593,12 +1949,16 @@ async function startServerInner(cfg, model, opts = {}) {
   out.write(`# ${new Date().toISOString()}\n# ${rt.exe} ${args.map((a) => (a.includes(' ') ? JSON.stringify(a) : a)).join(' ')}\n`);
 
   // 候选服务先独立存在，健康后才替换全局 server；加载失败不会破坏旧服务状态。
-  const candidate = {
-    status: 'loading',
+  const candidate = attachServerState({
+    status: 'starting',
     port,
     modelPath: model.path,
     modelName: alias,
     modelId: model.modelId || '',
+    paramsB: modelParamsB(model),
+    specType,
+    args: [...args],
+    notes: Array.isArray(startArgsOpts._notes) ? [...startArgsOpts._notes] : [],
     pid: null,
     startedAt: Date.now(),
     error: null,
@@ -1607,6 +1967,19 @@ async function startServerInner(cfg, model, opts = {}) {
     ctx,
     ngl,
     tierPlan: plan,
+    fit: { ...fitPlan },
+    fitSource: fitPlan.source,
+    memory: summarizeMemory(null),
+    parallel: parallelPlan.parallel,
+    parallelRequested: parallelPlan.parallel,
+    parallelPlan: { ...parallelPlan },
+    parallelSource: parallelPlan.source,
+    totalSlots: null,
+    checkpoints: checkpointPlan.checkpoints,
+    checkpointsRequested: checkpointPlan.checkpoints,
+    checkpointPlan: { ...checkpointPlan },
+    checkpointSource: checkpointPlan.source,
+    slidingWindow: Boolean(checkpointPlan.sliding),
     threads,
     backend: engine === 'diskinfer' ? 'diskinfer' : (rt.build || cfg.runtime.build || ''),
     reasoningEffort: cfg.runtime.reasoningEffort || 'default',
@@ -1640,12 +2013,15 @@ async function startServerInner(cfg, model, opts = {}) {
           ubatch: cfg.runtime.ubatch,
           mmap: cfg.runtime.mmap,
           mlock: cfg.runtime.mlock,
-          parallel: cfg.runtime.parallel,
+          parallel: parallelPlan.parallel,
+          kvUnified: parallelPlan.kvUnified,
+          checkpoints: checkpointPlan.checkpoints,
+          slidingWindow: Boolean(checkpointPlan.sliding),
           speculative: specEnabled,
           specType: specEnabled ? specType : 'off',
           draftModel: specType === 'draft-simple' ? draftModel : '',
         },
-  };
+  }, 'candidate');
 
   let child = null;
   let generation = 0;
@@ -1673,7 +2049,7 @@ async function startServerInner(cfg, model, opts = {}) {
       const engineName = engine === 'diskinfer' ? 'diskinfer' : 'llama-server';
       pushLog(`${engineName} 退出 code=${code} signal=${signal || ''} port=${port}`);
       if (myGen !== generation) return; // 已被回退重试替换掉的旧候选，不影响新状态
-      if (candidate.status === 'loading' || candidate.status === 'running') {
+      if (candidate.status === 'starting' || candidate.status === 'loading' || candidate.status === 'running') {
         candidate.status = 'error';
         candidate.error = `${engineName} 退出（code ${code}）`;
       }
@@ -1708,7 +2084,7 @@ async function startServerInner(cfg, model, opts = {}) {
       pushLog('草稿模型加载失败，回退到无投机解码重试');
       killChild(child);
       await new Promise((r) => setTimeout(r, 800));
-      candidate.status = 'loading';
+      candidate.status = 'starting';
       candidate.error = null;
       candidate.pid = null;
       // 去掉整组 --spec-type / --spec-draft-* 参数，其他参数原样保留。
@@ -1743,14 +2119,32 @@ async function startServerInner(cfg, model, opts = {}) {
       if (gpuOom) {
         pushLog('GPU 初始化显存不足，自动退回 CPU 重试');
         await new Promise((r) => setTimeout(r, 600));
-        candidate.status = 'loading';
+        candidate.status = 'starting';
         candidate.error = null;
         candidate.pid = null;
-        const cpuArgs = buildArgs(cfg, model, port, { ctx, ngl: 0, vramGB: plan.vramGB, cacheType: profileKv }, threads, alias, threadsBatch);
+        const cpuFit = { ...fitPlan, mode: 'off', source: 'fallback', reason: 'cpu-fallback', args: ['--fit', 'off'] };
+        const cpuParallel = {
+          ...parallelPlan,
+          parallel: 1,
+          kvUnified: false,
+          source: 'fallback',
+          reason: 'cpu-fallback',
+          args: [],
+        };
+        const cpuArgs = buildArgs(cfg, model, port, { ctx, ngl: 0, vramGB: plan.vramGB, cacheType: profileKv, fit: cpuFit, parallel: cpuParallel, checkpoints: checkpointPlan }, threads, alias, threadsBatch);
         child = launch(cpuArgs);
         ready = await waitReady(port, timeout, candidate);
         if (ready) {
           candidate.ngl = 0;
+          candidate.fit = cpuFit;
+          candidate.fitSource = cpuFit.source;
+          candidate.parallel = 1;
+          candidate.parallelPlan = { ...cpuParallel };
+          candidate.parallelSource = cpuParallel.source;
+          if (candidate.params) {
+            candidate.params.kvUnified = false;
+            candidate.params.parallel = 1;
+          }
           candidate.tierPlan = { ...plan, ngl: 0, mode: 'cpu-fallback', note: 'GPU 初始化 OOM，已自动退回 CPU' };
           candidate.params.kvCache = resolveKvCache(cfg, model.path, ctx, { vramGB: 0 });
         }
@@ -1766,8 +2160,21 @@ async function startServerInner(cfg, model, opts = {}) {
       throw new Error(message);
     }
   } catch (e) {
+    let logText = '';
+    try { logText = readTail(logFile, 16 * 1024); } catch { /* ignore */ }
+    const classified = classifyUpstream(String(e?.message || e) + ' ' + logText, {
+      stage: 'startup',
+      vramGB: plan.vramGB,
+      haveGB: plan.vramGB ? Number(plan.vramGB) : undefined,
+    });
     candidate.status = 'error';
     candidate.error = e.message;
+    candidate.errorCode = classified.error.code;
+    candidate.errorInfo = classified.error;
+    try {
+      e.code = classified.error.code;
+      e.errorInfo = classified.error;
+    } catch { /* frozen error */ }
     killChild(child);
     throw e;
   }
@@ -1812,6 +2219,23 @@ async function startServerInner(cfg, model, opts = {}) {
   });
   candidate.capabilities = probed.capabilities || effectiveCapabilities(model.capabilities || {}, probed);
   candidate.probe = probed;
+  candidate.fit = { ...fitPlan };
+  candidate.fitSource = fitPlan.source;
+  candidate.memory = probed.memory && typeof probed.memory === 'object'
+    ? probed.memory
+    : summarizeMemory(null);
+  const probedSlots = Number(probed.totalSlots);
+  if (Number.isFinite(probedSlots) && probedSlots > 0) {
+    // 以运行时 /props 的 total_slots 为准；启动参数只是请求值。
+    candidate.parallel = Math.max(1, Math.min(8, Math.round(probedSlots)));
+    candidate.totalSlots = candidate.parallel;
+    if (candidate.params) candidate.params.parallel = candidate.parallel;
+  } else {
+    candidate.totalSlots = candidate.parallel;
+  }
+  pushLog(`并发槽位：请求 ${parallelPlan.parallel}（${parallelPlan.source}/${parallelPlan.reason}），实际 ${candidate.parallel}${parallelPlan.kvUnified ? '，--kv-unified 已开' : ''}`);
+  pushLog(`长会话检查点：${checkpointPlan.checkpoints}（${checkpointPlan.source}/${checkpointPlan.reason}）${checkpointPlan.checkpoints > 0 ? '，--ctx-checkpoints 已开' : ''}`);
+  pushLog(`显存自适应：--fit ${fitPlan.mode}（${fitPlan.source}/${fitPlan.reason}${fitPlan.mode === 'on' ? `，最小上下文 ${fitPlan.fitCtx}` : ''}）`);
   candidate.probeSource = probed.source || 'heuristic';
   candidate.probeReason = probed.reason || '';
   candidate.supportsTools = candidate.capabilities?.supportsTools ?? null;
@@ -1876,7 +2300,21 @@ async function startServerInner(cfg, model, opts = {}) {
       capabilities: server.capabilities || null,
       chatTemplateCaps: server.chatTemplateCaps || null,
       ngl: server.ngl,
+      args: redactLaunchArgs(server.args),
       tierPlan: server.tierPlan,
+      fit: server.fit || null,
+      fitSource: server.fitSource || (server.fit?.source) || '',
+      memory: server.memory || null,
+      parallel: server.parallel || 1,
+      parallelRequested: server.parallelRequested || server.parallel || 1,
+      parallelPlan: server.parallelPlan || null,
+      parallelSource: server.parallelSource || (server.parallelPlan?.source) || '',
+      totalSlots: server.totalSlots || server.capabilities?.totalSlots || server.probe?.totalSlots || null,
+      ctxCheckpoints: server.checkpoints ?? null,
+      ctxCheckpointsRequested: server.checkpointsRequested ?? null,
+      ctxCheckpointPlan: server.checkpointPlan || null,
+      ctxCheckpointSource: server.checkpointSource || (server.checkpointPlan?.source) || '',
+      slidingWindow: server.slidingWindow ?? server.checkpointPlan?.sliding ?? null,
       threads: server.threads,
       backend: server.backend,
       reasoningEffort: server.reasoningEffort,
@@ -1887,7 +2325,6 @@ async function startServerInner(cfg, model, opts = {}) {
       probeReason: server.probeReason || server.probe?.reason || '',
       modalities: server.capabilities?.modalities || server.probe?.modalities || null,
       modelStatus: server.capabilities?.modelStatus || server.probe?.modelStatus || null,
-      totalSlots: server.capabilities?.totalSlots || server.probe?.totalSlots || null,
       inputModalities: server.capabilities?.inputModalities || server.probe?.inputModalities || null,
       hotPid: hotServer?.pid || null,
       hotPort: hotServer?.port || null,
@@ -1918,6 +2355,9 @@ async function retirePid(pid, port) {
 
 async function stopServerInner() {
   stopping = true;
+  if (server.status === 'running' || server.status === 'starting' || server.status === 'loading') {
+    transitionServer(server, 'stopping', 'user-stop');
+  }
   // 停止/生图前也要回收热备，否则两个进程同时占内存会把图片加载拖慢。
   await retireHot();
   let pid = server.pid;
@@ -1961,11 +2401,13 @@ async function stopServerInner() {
   proc = null;
   const stopped = { ...server };
   if (stopped.port) warmedPorts.delete(stopped.port);
-  server = {
+  server = attachServerState({
     status: 'stopped', port: null, modelPath: '', modelName: '', modelId: '',
     pid: null, startedAt: null, error: null, logTail: [], adopted: false,
     ctx: null, ngl: null, threads: null, backend: '', reasoningEffort: '', params: null,
-  };
+    parallel: null, parallelRequested: null, parallelPlan: null, parallelSource: '', totalSlots: null,
+    checkpoints: null, checkpointsRequested: null, checkpointPlan: null, checkpointSource: '', slidingWindow: null,
+  }, 'server');
   stopping = false;
   try {
     fs.rmSync(SERVER_FILE, { force: true });
@@ -2005,6 +2447,7 @@ export async function probeServerProps(port, apiKey, opts = {}) {
 export function serverStatus() {
   return {
     ...server,
+    args: redactLaunchArgs(server.args),
     baseUrl: server.port ? baseUrl(server.port) : null,
     apiBase: server.port ? apiBase(server.port) : null,
     webUi: server.port ? baseUrl(server.port) : null,
@@ -2054,16 +2497,24 @@ export async function adoptServer(cfg) {
           baseCapabilities: saved.capabilities || {},
           timeoutMs: 2000,
         })
-      : probeLlamaServer({
-          port: saved.port,
-          apiKey: cfg.apiKey,
-          modelId: saved.modelId,
-          modelPath: saved.modelPath,
-          baseCapabilities: saved.capabilities || {},
-          buildInfo: saved.buildInfo || '',
-          useCache: false,
-          timeoutMs: 2000,
-        })).catch((e) => ({
+      : adoptedEngine === 'stratum'
+        ? probeStratum({
+            port: saved.port,
+            modelId: saved.modelId,
+            modelPath: saved.modelPath,
+            baseCapabilities: saved.capabilities || {},
+            timeoutMs: 2000,
+          })
+        : probeLlamaServer({
+            port: saved.port,
+            apiKey: cfg.apiKey,
+            modelId: saved.modelId,
+            modelPath: saved.modelPath,
+            baseCapabilities: saved.capabilities || {},
+            buildInfo: saved.buildInfo || '',
+            useCache: false,
+            timeoutMs: 2000,
+          })).catch((e) => ({
       ok: false,
       source: 'heuristic',
       engine: adoptedEngine,
@@ -2073,24 +2524,48 @@ export async function adoptServer(cfg) {
     }));
     const caps = probed.capabilities || effectiveCapabilities(saved.capabilities || {}, probed);
     // 接管已有实例时同样以 /props 为准；探针失败就承认这是上次落盘的启动值。
-    const adoptedCtx = resolveContextView({
-      requestedCtx: saved.ctxRequested || saved.ctx || cfg.runtime?.ctx,
-      probed,
-      metaContextLength: Math.max(Number(saved.nativeContextLength) || 0, Number(saved.ctx) || 0),
-    });
-    server = {
+    // Stratum 没有 /props，只能沿用启动时落盘的 -c。
+    const adoptedCtx = adoptedEngine === 'stratum'
+      ? {
+          requested: Number(saved.ctxRequested || saved.ctx) || null,
+          effective: Number(saved.ctx) || null,
+          declared: Number(saved.nativeContextLength) || null,
+          source: 'startup',
+          reason: 'stratum-no-props',
+          adjusted: false,
+        }
+      : resolveContextView({
+          requestedCtx: saved.ctxRequested || saved.ctx || cfg.runtime?.ctx,
+          probed,
+          metaContextLength: Math.max(Number(saved.nativeContextLength) || 0, Number(saved.ctx) || 0),
+        });
+    const savedSlots = Number(probed.totalSlots) || Number(saved.totalSlots) || Number(saved.parallel) || Number(cfg.runtime?.parallel) || 1;
+    const adoptedParallel = Math.max(1, Math.min(8, Math.round(savedSlots)));
+    // 旧 server.json 没有检查点字段时不要伪造 0：面板会显示“未知”，而不是宣称关闭。
+    const adoptedCheckpoints = saved.ctxCheckpoints == null
+      ? null
+      : Math.max(0, Math.min(64, Math.round(Number(saved.ctxCheckpoints) || 0)));
+    // 旧 server.json 没有检查点字段时，至少用 GGUF 判断模型是不是滑窗；个数保持未知。
+    const adoptedMeta = saved.modelPath ? readGgufMeta(saved.modelPath) : {};
+    const adoptedSliding = saved.slidingWindow
+      ?? saved.ctxCheckpointPlan?.sliding
+      ?? (saved.modelPath
+        ? isSlidingWindowModel({ path: saved.modelPath, modelId: saved.modelId, name: saved.modelName }, adoptedMeta)
+        : null);
+    server = attachServerState({
       status: 'running',
       port: saved.port,
       modelPath: saved.modelPath || '',
       modelName: saved.modelName || path.basename(saved.modelPath || '', '.gguf'),
       modelId: saved.modelId || '',
+      args: Array.isArray(saved.args) ? saved.args : [],
       pid: saved.pid,
       startedAt: saved.startedAt || null,
       error: null,
-      logTail: ['（已接管上一次启动的 ' + (adoptedEngine === 'diskinfer' ? 'diskinfer' : 'llama-server') + '，PID ' + saved.pid + '）'],
+      logTail: ['（已接管上一次启动的 ' + (adoptedEngine === 'diskinfer' ? 'diskinfer' : adoptedEngine === 'stratum' ? 'Stratum' : 'llama-server') + '，PID ' + saved.pid + '）'],
       adopted: true,
       engine: adoptedEngine,
-      engineLabel: adoptedEngine === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : 'llama.cpp',
+      engineLabel: adoptedEngine === 'diskinfer' ? `diskinfer ${DISKINFER_VERSION}` : adoptedEngine === 'stratum' ? stratumLabel() : 'llama.cpp',
       arenaMiB: Number(saved.arenaMiB) || 0,
       diskMoe: Boolean(saved.diskMoe),
       diskShards: Array.isArray(saved.diskShards) ? saved.diskShards : [],
@@ -2103,6 +2578,28 @@ export async function adoptServer(cfg) {
       nativeContextLength: adoptedCtx.declared || null,
       ngl: saved.ngl ?? cfg.runtime?.ngl ?? null,
       tierPlan: saved.tierPlan || null,
+      fit: saved.fit || null,
+      fitSource: saved.fitSource || (saved.fit?.source) || '',
+      memory: saved.memory || probed.memory || null,
+      parallel: adoptedParallel,
+      parallelRequested: Math.max(1, Math.min(8, Number(saved.parallelRequested || saved.parallel) || adoptedParallel)),
+      parallelPlan: saved.parallelPlan || null,
+      parallelSource: saved.parallelSource || (saved.parallelPlan?.source) || '',
+      totalSlots: adoptedParallel,
+      checkpoints: adoptedCheckpoints,
+      checkpointsRequested: saved.ctxCheckpointsRequested == null
+        ? adoptedCheckpoints
+        : Math.max(0, Math.min(64, Math.round(Number(saved.ctxCheckpointsRequested) || 0))),
+      checkpointPlan: saved.ctxCheckpointPlan || (adoptedCheckpoints == null ? null : {
+        checkpoints: adoptedCheckpoints,
+        source: saved.ctxCheckpointSource || 'saved',
+        reason: 'adopted',
+        sliding: adoptedSliding,
+        mode: 'unknown',
+        args: [],
+      }),
+      checkpointSource: saved.ctxCheckpointSource || (saved.ctxCheckpointPlan?.source) || (adoptedCheckpoints == null ? '' : 'saved'),
+      slidingWindow: adoptedSliding,
       threads: saved.threads || cfg.runtime?.threads || null,
       backend: saved.backend || cfg.runtime?.build || '',
       reasoningEffort: saved.reasoningEffort || cfg.runtime?.reasoningEffort || 'default',
@@ -2127,8 +2624,17 @@ export async function adoptServer(cfg) {
             ctx: adoptedCtx.effective || null,
             diskStream: true,
           }
-        : null,
-    };
+        : adoptedEngine === 'stratum'
+          ? {
+              engine: 'stratum',
+              engineLabel: stratumLabel(),
+              ctx: adoptedCtx.effective || null,
+              parallel: adoptedParallel,
+              spec: String(saved.specType || '') === 'ngram-mod',
+              kvCache: saved.params?.kvCache || 'auto',
+            }
+          : null,
+    }, 'adopted-server');
     // 接管的是上一次已经跑起来、且 /health 通过的实例，预热不应挡首个请求；
     // 后台再补一次 warmup，避免每次重启网关都白等最多 8 秒。diskinfer 跳过。
     if (adoptedEngine !== 'diskinfer') void warmupOnce(server.port, cfg).catch(() => {});

@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { DATA_DIR, ensureDir, loadConfig } from './settings.mjs';
 import { snapshot, mediaSnapshot, action, boot, VERSION, setContext, setHostContext, startModelWatcher } from './service.mjs';
@@ -16,6 +17,7 @@ import { stopApiService } from './api-service.mjs';
 import { discoverCatalog } from './catalog-update.mjs';
 import { audioOutputPath } from './audio.mjs';
 import { mediaOutputPath, mediaOutputMime, generateMedia } from './media-engine.mjs';
+import { isPathInside } from './paths.mjs';
 
 export const name = 'dsh-plugin-local-llm';
 export const inject = ['tools'];
@@ -136,7 +138,7 @@ function hwLine(hw) {
 function serverLine(s) {
   const st = s.runtime?.server || s.server || {};
   if (st.status === 'running') return `运行中 · ${st.apiBase}（${st.modelName}，端口 ${st.port}）`;
-  if (st.status === 'loading') return '模型加载中';
+  if (st.status === 'starting' || st.status === 'loading') return '模型加载中';
   if (st.status === 'error') return `启动失败：${st.error || '看日志'}`;
   return '未启动';
 }
@@ -270,7 +272,7 @@ function localLlmTool() {
   return defineTool({
     name: 'local_llm',
     description:
-      '把 AI 装进自己的电脑：检测电脑配置并推荐合适的模型，下载或导入模型，启动本地服务，自动加入 Harness 模型列表，直接离线对话；也能在本机生成图片和视频。action=status/recommend/list/download/import/start/stop/restart/chat/media_image/media_video/refresh/harness/default/gateway/runtime。',
+      '把 AI 装进自己的电脑：检测电脑配置并推荐合适的模型，下载或导入模型，启动本地服务，自动加入 Harness 模型列表，直接离线对话；也能用本机或云端 API 生成图片和视频。action=status/recommend/list/download/import/start/stop/restart/chat/media_image/media_video/refresh/harness/default/gateway/runtime。',
     parameters: {
       action: {
         type: 'string',
@@ -287,6 +289,13 @@ function localLlmTool() {
       height: { type: 'number', description: '生成高度，默认图片 512 / 视频 384' },
       steps: { type: 'number', description: '生成精细度，默认图片 4 / 视频 12' },
       frames: { type: 'number', description: '视频帧数，默认 16' },
+      seconds: { type: 'number', description: '云端视频秒数，1–30，默认按设置' },
+      size: { type: 'string', description: '生成尺寸，例如 1024x1024；留空用模型默认' },
+      media_backend: { type: 'string', enum: ['local', 'api', 'tela'], description: '媒体生成本机推理、云端 API，或 Tela/MiniMax-H3 本地视频运行时，默认 local' },
+      media_model: { type: 'string', description: '云端媒体模型 id（api-media-image / api-media-video）；本机可留空' },
+      recipe_id: { type: 'string', description: '玩法模板 id；填了会按模板渲染 prompt' },
+      recipe_slots: { type: 'object', description: '玩法模板的空位值，例如 {"subject":"灯塔","place":"海边"}' },
+      extra_prompt: { type: 'string', description: '玩法模板之外的补充要求' },
       system: { type: 'string', description: '对话时的系统提示，可选' },
       max_tokens: { type: 'number', description: '对话最多输出多少 token，默认 512' },
       source: { type: 'string', enum: ['auto', 'hf-mirror', 'hf', 'modelscope'], description: '下载源，默认按设置' },
@@ -302,7 +311,7 @@ function localLlmTool() {
       if (a === 'status') {
         const s = await snapshot();
         return out(
-          `本机：${hwLine(s.hardware)}\n本地服务：${serverLine(s)}；llama.cpp：${s.runtime.installed ? s.runtime.version || s.runtime.exe : '未安装'}${s.runtime.disk?.installed ? '；diskinfer：' + (s.runtime.disk.version || s.runtime.disk.exe) : ''}；已下载/导入 ${s.modelCount} 个模型；网关：${s.gateway.running ? s.gateway.baseURL : '未启动'}；Harness：${s.harness.configured ? '已接入 ' + s.harness.modelCount + ' 个模型' : '未接入'}。`,
+          `本机：${hwLine(s.hardware)}\n本地服务：${serverLine(s)}；llama.cpp：${s.runtime.installed ? s.runtime.version || s.runtime.exe : '未安装'}${s.runtime.disk?.installed ? '；diskinfer：' + (s.runtime.disk.version || s.runtime.disk.exe) : ''}${s.runtime.stratum?.installed ? '；Stratum：' + (s.runtime.stratum.version || s.runtime.stratum.exe) : ''}；已下载/导入 ${s.modelCount} 个模型；网关：${s.gateway.running ? s.gateway.baseURL : '未启动'}；Harness：${s.harness.configured ? '已接入 ' + s.harness.modelCount + ' 个模型' : '未接入'}。`,
           {
             hardware: s.hardware,
             runtime: s.runtime,
@@ -388,16 +397,23 @@ function localLlmTool() {
         const mode = a === 'media_video' ? 'video' : 'image';
         const r = await generateMedia(loadConfig(), {
           mode, prompt,
+          backend: args.media_backend || 'local',
+          familyId: args.media_model || undefined,
           width: args.width, height: args.height,
+          size: args.size, seconds: args.seconds,
           steps: args.steps, frames: args.frames,
+          recipeId: args.recipe_id, recipeSlots: args.recipe_slots, extraPrompt: args.extra_prompt,
         });
         const label = mode === 'video' ? '视频' : '图片';
+        const how = r.backend === 'api' ? '（云端 API）' : r.backend === 'tela' ? '（Tela 本地）' : '（本机）';
+        const recipe = r.recipeTitle ? ' · 玩法「' + r.recipeTitle + '」' : '';
         const preview = mode === 'video'
           ? `下载/播放：${r.url}`
           : `![生成的图片](${r.url})`;
-        return out(`已生成${label}：${r.name}（${Math.round((r.elapsedMs || 0) / 1000)} 秒，seed ${r.seed}）\n${preview}`, {
+        return out(`已生成${label}${how}${recipe}：${r.name}（${Math.round((r.elapsedMs || 0) / 1000)} 秒，seed ${r.seed}）\n${preview}`, {
           mode: r.mode, name: r.name, url: r.url, elapsedMs: r.elapsedMs, seed: r.seed,
           width: r.width, height: r.height, frames: r.frames, steps: r.steps,
+          seconds: r.seconds, backend: r.backend, recipeId: r.recipeId, recipeTitle: r.recipeTitle,
         });
       }
       if (a === 'refresh') {
@@ -467,6 +483,12 @@ function writeBootLog(lines) {
   } catch {
     /* ignore */
   }
+}
+
+function panelRequestId(req) {
+  const raw = String(req?.headers?.['x-request-id'] || '').trim();
+  if (/^[a-z0-9][a-z0-9._:-]{3,63}$/i.test(raw)) return raw.slice(0, 64);
+  return crypto.randomBytes(6).toString('hex').slice(0, 8);
 }
 
 export function apply(ctx, config = {}) {
@@ -541,7 +563,17 @@ export function apply(ctx, config = {}) {
   try {
     if (typeof ctx.inject !== 'function') throw new Error('宿主 ctx 没有 inject');
     ctx.inject(['webServer'], (webCtx) => {
-      const dispose = webCtx.webServer.register({
+      // 面板路由统一注入请求 ID：日志、响应头、错误排查能对上同一串。
+      const registerRoute = (opts) => webCtx.webServer.register({
+        ...opts,
+        handler: async (req, res) => {
+          const reqId = panelRequestId(req);
+          req.reqId = reqId;
+          try { res.setHeader('X-Request-Id', reqId); } catch { /* 已发头时忽略 */ }
+          return opts.handler(req, res);
+        },
+      });
+      const dispose = registerRoute({
         kind: 'exact',
         path: '/api/local-llm/media-output',
         handler: async (req, res) => {
@@ -588,7 +620,7 @@ export function apply(ctx, config = {}) {
       } catch {
         /* ignore */
       }
-      const disposeAudio = webCtx.webServer.register({
+      const disposeAudio = registerRoute({
         kind: 'exact',
         path: '/api/local-llm/audio-file',
         handler: async (req, res) => {
@@ -609,7 +641,7 @@ export function apply(ctx, config = {}) {
         },
       });
       try { ctx.effect(() => disposeAudio, 'local-llm: audio-file'); } catch { /* ignore */ }
-      const disposeFile = webCtx.webServer.register({
+      const disposeFile = registerRoute({
         kind: 'exact',
         path: '/api/local-llm/file',
         handler: async (req, res) => {
@@ -617,7 +649,7 @@ export function apply(ctx, config = {}) {
             const u = new URL(req.url || '/', 'http://127.0.0.1');
             const wanted = String(u.searchParams.get('path') || '');
             const p = path.resolve(wanted);
-            if (!p.startsWith(path.resolve(DATA_DIR))) {
+            if (!isPathInside(DATA_DIR, p)) {
               res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
               return res.end('forbidden');
             }
@@ -641,7 +673,7 @@ export function apply(ctx, config = {}) {
       } catch {
         /* ignore */
       }
-      const disposeWriteStatus = webCtx.webServer.register({
+      const disposeWriteStatus = registerRoute({
         kind: 'exact',
         path: '/api/local-llm/write-status',
         handler: async (req, res) => {
@@ -668,7 +700,7 @@ export function apply(ctx, config = {}) {
       } catch {
         /* ignore */
       }
-      const disposeCfg = webCtx.webServer.register({
+      const disposeCfg = registerRoute({
         kind: 'exact',
         path: '/api/local-llm/config',
         handler: async (req, res) => {
@@ -698,7 +730,12 @@ export function apply(ctx, config = {}) {
             return send(200, s);
           } catch (e) {
             console.warn('[local-llm] 面板请求失败：' + e.message);
-            return send(500, { ok: false, error: e.message });
+            return send(500, {
+              ok: false,
+              error: e.message,
+              errorCode: e.errorInfo?.code || e.code || '',
+              errorInfo: e.errorInfo || null,
+            });
           }
         },
       });

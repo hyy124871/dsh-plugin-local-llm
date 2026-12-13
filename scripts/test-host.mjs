@@ -47,6 +47,8 @@ await new Promise((r) => srv.listen(0, '127.0.0.1', r));
 const base = 'http://127.0.0.1:' + srv.address().port;
 const get = async () => {
   const r = await fetch(base + '/api/local-llm/config');
+  const rid = r.headers.get('x-request-id');
+  if (!rid || !/^[a-z0-9]{8}$/i.test(rid)) throw new Error('缺少稳定的 X-Request-Id: ' + rid);
   const j = await r.json();
   if (!r.ok || j.ok === false) throw new Error('GET failed: ' + JSON.stringify(j).slice(0, 200));
   return j;
@@ -59,6 +61,19 @@ const post = async (body) => {
 };
 
 const s = await get();
+// B1-001：启动诊断文件与 snapshot 都要有可读的分阶段耗时。
+let boot = s.boot;
+for (let i = 0; i < 20 && !boot; i++) {
+  await new Promise((r) => setTimeout(r, 100));
+  boot = (await get()).boot;
+}
+if (!boot || !boot.stages || typeof boot.totalMs !== 'number') {
+  throw new Error('snapshot 缺少 boot 启动耗时: ' + JSON.stringify(boot || null).slice(0, 200));
+}
+if (typeof boot.stages.configRead !== 'number' || typeof boot.stages.gatewayStart !== 'number') {
+  throw new Error('boot.stages 缺少关键阶段: ' + JSON.stringify(boot.stages));
+}
+console.log('boot:', boot.totalMs + 'ms', Object.keys(boot.stages).join(','));
 // D5：面板「上下文预算」依赖 snapshot.budget；未运行时应是 0 上限 + 明确说明，而不是假数字。
 if (!s.budget || typeof s.budget.total !== 'number' || typeof s.budget.advice !== 'string' || typeof s.budget.label !== 'string') {
   throw new Error('snapshot 缺少 budget 视图: ' + JSON.stringify(s.budget || null).slice(0, 200));

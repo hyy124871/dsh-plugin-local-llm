@@ -75,6 +75,12 @@ out = preparePayload({ messages: [{ role: 'user', content: longText }], max_toke
 ok(out.payload.max_tokens <= 1024, '输出预算不超过 ctx/4 | got=' + out.payload.max_tokens);
 ok(out.payload.max_tokens >= 256, '输出预算保留下限 | got=' + out.payload.max_tokens);
 ok(out.payload.max_tokens > 1, '精简后不会只剩 1 token');
+ok(out.stats.lean === true && out.payload.cache_prompt === true, '精简/裁剪请求默认保留 cache_prompt，靠 LCP 复用前缀');
+const leanLegacy = preparePayload({ messages: [{ role: 'user', content: longText }], max_tokens: 4096 }, { ...cfg, gateway: { ...cfg.gateway, cacheBypassOnCompact: true } }, st);
+ok(leanLegacy.payload.cache_prompt === false, '显式开关时精简请求关闭 cache_prompt');
+
+const shortOut = preparePayload({ messages: [{ role: 'user', content: '你好' }], max_tokens: 512 }, cfg, st);
+ok(shortOut.payload.cache_prompt !== false, '正常短请求保留 cache_prompt');
 
 // R1 14B 现场回归：8K 上下文 + 31 个工具，Harness 因溢出只给 1 token；
 // 网关精简后必须恢复出可用的输出预算。

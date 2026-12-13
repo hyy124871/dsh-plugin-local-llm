@@ -8,7 +8,9 @@ export const SECTION_KEYS = ['system', 'history', 'tool'];
 
 export const DEFAULT_SECTION_BUDGETS = {
   system: 16000,
-  history: 32000,
+  // history 预算是 prefill 的主要来源：32000 字 ≈ 11K token，本机实测要 84 秒。
+  // 收到 12000 字（约 4K token，prefill 20–30 秒），需要更长历史时再手动调大。
+  history: 12000,
   tool: 24000,
 };
 
@@ -64,6 +66,21 @@ export function sectionBudgets(cfg = {}, ctx = 0) {
     }
   }
   return b;
+}
+
+/**
+ * 从插件配置生成 compactMessageSections 的 opts。
+ * historyMode：head-tail（默认，保头 + 删中段，前缀可复用）/ drop-oldest（旧行为）。
+ * headShare：头段最多占 history 预算的比例，默认 0.5。
+ */
+export function compactOptions(cfg = {}, extra = {}) {
+  const g = cfg.gateway || {};
+  const share = Number(g.compactHeadShare);
+  return {
+    ...extra,
+    historyMode: String(g.compactHistoryMode || 'head-tail') === 'drop-oldest' ? 'drop-oldest' : 'head-tail',
+    headShare: Number.isFinite(share) ? Math.max(0, Math.min(0.8, share)) : 0.5,
+  };
 }
 
 /** 找出第一段 system、普通历史消息下标、工具结果下标（保持原顺序）。 */
@@ -208,12 +225,24 @@ export function compactMessageSections(messages, budgets = DEFAULT_SECTION_BUDGE
   // ---- history ----
   // 先按当前（可能已截断工具结果）重新找下标，避免索引错位。
   const afterTool = classifySections(list);
+  // head 段保留下来的消息对象引用；二次复核时不能再改它们，否则前缀会变。
+  const headKeep = new Set();
+  let historyAction = 'dropped-oldest';
   if (afterTool.history.length && b.history > 0) {
     const historyChars = afterTool.history.reduce((n, i) => n + messageChars(list[i]), 0);
     if (historyChars > b.history) {
       const userIdx = afterTool.history.filter((i) => list[i].role === 'user');
       // 最近两轮：从倒数第二条 user 开始整段保留（含它后面的 assistant / tool）。
       const protectFrom = userIdx.length >= 2 ? userIdx[userIdx.length - 2] : (userIdx[0] ?? 0);
+      const firstIdx = afterTool.systemIndex >= 0 ? afterTool.systemIndex + 1 : 0;
+      const mode = String(opts.historyMode || 'head-tail');
+      const headShareRaw = Number(opts.headShare);
+      const headShare = Number.isFinite(headShareRaw) ? Math.max(0, Math.min(0.8, headShareRaw)) : 0.5;
+      // head-tail：固定保留最早的几条，删掉中段。前缀（system + head）跨轮不变，
+      // llama.cpp 的 LCP 匹配就能整段复用，只有尾段需要重新 prefill。
+      // drop-oldest：旧行为，head 预算为 0，等价于只留尾段。
+      const headBudget = mode === 'drop-oldest' ? 0 : Math.floor(b.history * headShare);
+      const tailBudget = Math.max(0, b.history - headBudget);
       let start = list.length;
       let used = 0;
       for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -221,15 +250,43 @@ export function compactMessageSections(messages, budgets = DEFAULT_SECTION_BUDGE
         // 工具结果有独立的 tool 预算，不能在 history 预算里再算一遍；
         // 否则一段长工具结果会把最近对话挤掉。
         const chars = list[i] && list[i].role === 'tool' ? 0 : messageChars(list[i]);
-        if (i < protectFrom && used + chars > b.history) break;
+        if (i < protectFrom && used + chars > tailBudget) break;
         start = i;
         used += chars;
       }
+      // 截断点不能落在 tool 结果上，否则会把 assistant tool_calls 留在窗口外，
+      // 形成“孤儿 tool 消息”，llama.cpp 的模板会直接报错。
+      while (start > 0 && list[start] && list[start].role === 'tool') start -= 1;
+      // 尾段尽量从一条 user 消息开始：否则窗口里会出现“没有提问的回答”，小模型会跟着跑偏。
+      // 只会丢 protectFrom 之前的消息，最近两轮不受影响。
+      while (start < protectFrom && list[start] && list[start].role !== 'user') start += 1;
+      // 头段：从 system 之后按顺序吃满 head 预算，且不能伸进尾段。
+      let headEnd = firstIdx - 1;
+      let headUsed = 0;
+      if (headBudget > 0) {
+        for (let i = firstIdx; i < start; i += 1) {
+          const chars = list[i] && list[i].role === 'tool' ? 0 : messageChars(list[i]);
+          if (headUsed + chars > headBudget) break;
+          headEnd = i;
+          headUsed += chars;
+        }
+        // 头段末条不能停在“已发起工具调用、结果却落在被删中段”的 assistant 上。
+        while (headEnd >= firstIdx && list[headEnd] && Array.isArray(list[headEnd].tool_calls) && list[headEnd].tool_calls.length) {
+          headEnd -= 1;
+        }
+      }
+      // 头尾之间必须真的删掉了东西；否则退化成只留尾段，保证预算一定被满足。
+      const keepHead = headEnd >= firstIdx && headEnd < start - 1;
       if (start > 0) {
-        // 截断点不能落在 tool 结果上，否则会把 assistant tool_calls 留在窗口外，
-        // 形成“孤儿 tool 消息”，llama.cpp 的模板会直接报错。
-        while (start > 0 && list[start] && list[start].role === 'tool') start -= 1;
-        const head = afterTool.systemIndex >= 0 && afterTool.systemIndex < start ? [list[afterTool.systemIndex]] : [];
+        const head = [];
+        if (afterTool.systemIndex >= 0 && afterTool.systemIndex < start) head.push(list[afterTool.systemIndex]);
+        if (keepHead) {
+          for (let i = firstIdx; i <= headEnd; i += 1) {
+            head.push(list[i]);
+            headKeep.add(list[i]);
+          }
+          historyAction = 'dropped-middle';
+        }
         const tail = list.slice(start);
         list = head.concat(tail);
       }
@@ -238,6 +295,7 @@ export function compactMessageSections(messages, budgets = DEFAULT_SECTION_BUDGE
       for (let k = 0; k < list.length; k += 1) {
         if (k === afterTool.systemIndex) continue;
         if (list[k] && list[k].role === 'tool') continue; // 工具结果只受 tool 预算约束
+        if (headKeep.has(list[k])) continue; // 头段保持原样，前缀才能复用
         if (messageChars(list[k]) <= b.history) continue;
         const raw = textOf(list[k].content);
         if (raw.length <= b.history) continue;
@@ -249,13 +307,14 @@ export function compactMessageSections(messages, budgets = DEFAULT_SECTION_BUDGE
 
   // ---- history 二次复核 ----
   // 首轮按“最近两轮整段保留”可能仍超 history 预算（例如多段超长粘贴）。
-  // 此处只截普通消息正文，不动 tool 结果与 tool_calls，保证协议闭合。
+  // 此处只截普通消息正文，不动 tool 结果与 tool_calls，保证协议闭合；
+  // 头段消息一律不截，否则下一轮的前缀就变了，缓存全部作废。
   let list2 = list;
   const postHistory = classifySections(list2);
   if (postHistory.history.length && b.history > 0) {
     const total = postHistory.history.reduce((n, i) => (list2[i].role === 'tool' ? n : n + messageChars(list2[i])), 0);
     if (total > b.history) {
-      const plain = postHistory.history.filter((i) => list2[i].role !== 'tool');
+      const plain = postHistory.history.filter((i) => list2[i].role !== 'tool' && !headKeep.has(list2[i]));
       const share = Math.max(200, Math.floor(b.history / Math.max(1, plain.length)) - HISTORY_MARKER.length);
       for (const i of plain) {
         const raw = textOf(list2[i].content);
@@ -291,9 +350,10 @@ export function compactMessageSections(messages, budgets = DEFAULT_SECTION_BUDGE
     report.tool.truncatedMessages = tool.length;
   }
   if (report.history.compacted) {
-    report.history.action = 'dropped-oldest';
+    report.history.action = historyAction;
     report.history.droppedMessages = Math.max(0, before.historyCount - afterIndex.history.length);
     report.history.protectedLastTwoRounds = true;
+    report.history.headKept = headKeep.size;
   }
   // 计数：system 只算第一段；history/tool 用最终分类结果。
   report.system.count = afterIndex.systemIndex >= 0 ? 1 : 0;
@@ -321,8 +381,25 @@ export function buildCompactionReport(originalMessages, finalMessages, budgets =
   };
   if (report.system.compacted) report.system.action = 'truncated';
   if (report.tool.compacted) report.tool.action = 'truncated';
-  if (report.history.compacted) report.history.action = 'dropped-oldest';
+  if (report.history.compacted) {
+    // 这里只有“原始 vs 最终”两堆消息，认不出压缩模式；用“最早一条普通消息是否还在”
+    // 判断是保头删中段还是整段丢最旧。
+    report.history.action = headKeptAfterCompaction(originalMessages, finalMessages)
+      ? 'dropped-middle'
+      : 'dropped-oldest';
+  }
   return report;
+}
+
+/** 最终消息里是否仍保留着原始历史的最早一条普通消息（保头模式）。 */
+function headKeptAfterCompaction(originalMessages, finalMessages) {
+  const first = (Array.isArray(originalMessages) ? originalMessages : [])
+    .find((m) => m && m.role !== 'system' && m.role !== 'tool');
+  if (!first) return false;
+  const probe = textOf(first.content).slice(0, 200);
+  if (!probe) return false;
+  return (Array.isArray(finalMessages) ? finalMessages : [])
+    .some((m) => m && m.role !== 'system' && textOf(m.content).startsWith(probe));
 }
 
 /** 面板一行摘要：system 100% · history 42% · tool 18%。 */
@@ -375,4 +452,47 @@ export function hardClampMessages(messages, maxChars = 8000, marker = '\n[内容
     changed: cleaned.length !== list.length,
     maxChars: budget,
   };
+}
+
+/** A3-020：相同内容的工具结果只保留最后一次，旧的替换成短标记，协议仍然闭合。 */
+export function dedupeToolMessages(messages) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const seen = new Map();
+  let deduped = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const msg = list[i];
+    if (!msg || msg.role !== 'tool') continue;
+    const text = textOf(msg.content).trim();
+    if (!text) continue;
+    const key = text.length + '|' + text.slice(0, 80) + '|' + text.slice(-80);
+    if (seen.has(key)) {
+      const old = seen.get(key);
+      list[old] = { ...list[old], content: '[重复工具结果已省略]' };
+      deduped += 1;
+    }
+    seen.set(key, i);
+  }
+  return { messages: list, deduped };
+}
+
+/**
+ * A3-005 / A3-015：把钉住的条目与跨会话记忆注入 system 前缀。
+ * 只加在 system 文本里，不改历史消息；注入内容不参与压缩，保证多轮后仍在。
+ */
+export function injectPinsAndMemory(messages, cfg = {}) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const pins = Array.isArray(cfg.pins) ? cfg.pins.filter((p) => p && String(p.text || '').trim()) : [];
+  const memory = cfg.memory && cfg.memory.enabled ? (Array.isArray(cfg.memory.facts) ? cfg.memory.facts : []) : [];
+  const lines = [];
+  for (const p of pins.slice(0, 12)) lines.push('[重要] ' + String(p.text).trim());
+  for (const f of memory.slice(0, 3)) lines.push('[记忆] ' + String(f.text || f).trim());
+  if (!lines.length) return list;
+  const block = '\n\n' + lines.join('\n');
+  const sysIndex = list.findIndex((m) => m && m.role === 'system');
+  if (sysIndex >= 0) {
+    list[sysIndex] = { ...list[sysIndex], content: textOf(list[sysIndex].content) + block };
+  } else {
+    list.unshift({ role: 'system', content: lines.join('\n') });
+  }
+  return list;
 }

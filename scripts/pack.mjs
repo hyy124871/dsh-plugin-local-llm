@@ -4,6 +4,7 @@
  *
  * 用法：
  *   node scripts/pack.mjs --with-runtime
+ *   node scripts/pack.mjs --stratum-only      # 默认包：只内置 Stratum，其余运行时按需下载
  *   node scripts/pack.mjs --without-runtime
  *   node scripts/pack.mjs --with-runtime --no-zip   # 只做清单/依赖自检
  *
@@ -28,9 +29,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_DIR = path.join(ROOT, 'src');
 const RUNTIME_DIR = path.join(ROOT, 'assets', 'runtime');
+const STRATUM_RUNTIME_DIR = path.join(RUNTIME_DIR, 'stratum');
 const MEDIA_RUNTIME_DIR = path.join(RUNTIME_DIR, 'media');
-const ROOT_FILES = ['package.json', 'README.md', 'INSTALL.md', 'RELEASE_NOTES.md', 'CHANGELOG.md', 'LICENSE', 'cordis.patch.yml'];
-const ROOT_DIRS = ['src', 'lib', 'scripts', 'docs/iteration', 'assets'];
+// 包内 release-check 的「依赖漏洞扫描」需要 package-lock.json；漏打会让解压后 23/24。
+const ROOT_FILES = ['package.json', 'package-lock.json', 'README.md', 'INSTALL.md', 'RELEASE_NOTES.md', 'CHANGELOG.md', 'LICENSE', 'cordis.patch.yml'];
+// docs 必须整目录进包：包内 release-check / test-b10 / ledger 会读
+// docs/error-codes.md、docs/tech-debt.md、docs/THIRD_PARTY_NOTICES.md 和 docs/升级点1000-2026-12-07.md。
+// 之前只打 docs/iteration，导致解压后 release-check 15/21、test-b10 连锁失败。
+const ROOT_DIRS = ['src', 'lib', 'scripts', 'docs', 'assets'];
 
 function fail(message) {
   throw new Error(`PACK CHECK FAILED: ${message}`);
@@ -70,15 +76,16 @@ function hasFileNamed(dir, name) {
 }
 
 function parseArgs(argv) {
-  const opts = { withRuntime: false, zip: true, out: null, expectSrc: null };
+  const opts = { withRuntime: false, stratumOnly: false, zip: true, out: null, expectSrc: null };
   for (const arg of argv) {
     if (arg === '--with-runtime') opts.withRuntime = true;
     else if (arg === '--without-runtime') opts.withRuntime = false;
+    else if (arg === '--stratum-only') opts.stratumOnly = true;
     else if (arg === '--no-zip') opts.zip = false;
     else if (arg.startsWith('--out=')) opts.out = arg.slice('--out='.length);
     else if (arg.startsWith('--expect-src=')) opts.expectSrc = Number(arg.slice('--expect-src='.length));
     else if (arg === '--help' || arg === '-h') {
-      console.log('用法: node scripts/pack.mjs [--with-runtime|--without-runtime] [--no-zip] [--out=xxx.zip]');
+      console.log('用法: node scripts/pack.mjs [--with-runtime|--without-runtime|--stratum-only] [--no-zip] [--out=xxx.zip]');
       process.exit(0);
     } else {
       fail(`未知参数 ${arg}`);
@@ -87,6 +94,7 @@ function parseArgs(argv) {
   if (opts.expectSrc !== null && (!Number.isInteger(opts.expectSrc) || opts.expectSrc <= 0)) {
     fail('--expect-src 必须是正整数');
   }
+  if (opts.withRuntime && opts.stratumOnly) fail('--with-runtime 与 --stratum-only 不能同时使用');
   return opts;
 }
 
@@ -159,24 +167,31 @@ function assertImportGraph(entry) {
   return { modules: allSrc.length, seen: seen.size };
 }
 
-function collectFiles(withRuntime) {
+function collectFiles(withRuntime, stratumOnly = false) {
   const files = [];
   for (const name of ROOT_FILES) {
     const full = path.join(ROOT, name);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) files.push(full);
   }
+  const stratumPrefix = STRATUM_RUNTIME_DIR + path.sep;
   for (const name of ROOT_DIRS) {
     const full = path.join(ROOT, name);
     if (!fs.existsSync(full)) continue;
     for (const file of walkDir(full)) {
-      if (!withRuntime && file.startsWith(RUNTIME_DIR + path.sep)) continue;
+      if (!withRuntime && file.startsWith(RUNTIME_DIR + path.sep)) {
+        if (stratumOnly && file.startsWith(stratumPrefix)) {
+          // 默认包只带 Stratum；llama.cpp / media / diskinfer 按需下载。
+        } else {
+          continue;
+        }
+      }
       files.push(file);
     }
   }
   return [...new Set(files)].sort((a, b) => relOf(a).localeCompare(relOf(b)));
 }
 
-function buildManifest(pkg, entry, withRuntime, files, srcCount, runtimeCount) {
+function buildManifest(pkg, entry, withRuntime, files, srcCount, runtimeCount, runtimeMode = 'none') {
   const fileEntries = files.map((file) => ({
     path: relOf(file),
     bytes: fs.statSync(file).size,
@@ -190,6 +205,7 @@ function buildManifest(pkg, entry, withRuntime, files, srcCount, runtimeCount) {
     // 没有 git 命令/未提交时不能把旧 HEAD 冒充当前源码；后缀标出这是本地工作树构建。
     commit: (() => { const c = gitCommit(); return c === 'unknown' ? c : c + '-local'; })(),
     withRuntime,
+    runtimeMode,
     entry: relOf(entry),
     srcFiles: srcCount,
     runtimeFiles: runtimeCount,
@@ -221,6 +237,11 @@ function verifyTree(treeRoot, manifest, label) {
   const runtimeFiles = all.filter((file) => treeRel(treeRoot, file).startsWith('assets/runtime/'));
   if (manifest.withRuntime) {
     if (runtimeFiles.length < 130) fail(`${label}: assets/runtime 仅 ${runtimeFiles.length} 个文件，要求 >= 130`);
+    if (runtimeFiles.length !== manifest.runtimeFiles) fail(`${label}: runtime 文件数 ${runtimeFiles.length} != ${manifest.runtimeFiles}`);
+  } else if (manifest.runtimeMode === 'stratum-only') {
+    if (!runtimeFiles.length) fail(`${label}: stratum-only 包没有 Stratum 运行时`);
+    const outside = runtimeFiles.filter((file) => !treeRel(treeRoot, file).startsWith('assets/runtime/stratum/'));
+    if (outside.length) fail(`${label}: stratum-only 包混入非 Stratum 运行时：${outside.slice(0, 3).map((f) => treeRel(treeRoot, f)).join(', ')}`);
     if (runtimeFiles.length !== manifest.runtimeFiles) fail(`${label}: runtime 文件数 ${runtimeFiles.length} != ${manifest.runtimeFiles}`);
   } else if (runtimeFiles.length) {
     fail(`${label}: no-runtime 包仍含 assets/runtime（${runtimeFiles.length} 个）`);
@@ -304,16 +325,23 @@ function main() {
       fail('assets/runtime 缺少 diskinfer/win-x64/disktui.exe');
     }
   }
+  if (opts.stratumOnly && !hasFileNamed(path.join(STRATUM_RUNTIME_DIR, 'win-x64'), 'stratum-server.exe')) {
+    fail('assets/runtime/stratum/win-x64 缺少 stratum-server.exe');
+  }
 
-  const files = collectFiles(opts.withRuntime);
+  const files = collectFiles(opts.withRuntime, opts.stratumOnly);
   if (!files.length) fail('没有可打包文件');
-  const runtimeCount = opts.withRuntime ? walkDir(RUNTIME_DIR).length : 0;
-  const out = path.resolve(ROOT, opts.out || `dsh-plugin-local-llm-${pkg.version}-${opts.withRuntime ? 'with-runtime' : 'no-runtime'}.zip`);
+  const runtimeMode = opts.withRuntime ? 'full' : opts.stratumOnly ? 'stratum-only' : 'none';
+  const runtimeCount = runtimeMode === 'none'
+    ? 0
+    : files.filter((file) => file.startsWith(RUNTIME_DIR + path.sep)).length;
+  const suffix = opts.withRuntime ? 'with-runtime' : opts.stratumOnly ? 'stratum' : 'no-runtime';
+  const out = path.resolve(ROOT, opts.out || `dsh-plugin-local-llm-${pkg.version}-${suffix}.zip`);
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-stage-'));
   const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-extract-'));
 
   try {
-    const manifest = buildManifest(pkg, entry, opts.withRuntime, files, srcCount, runtimeCount);
+    const manifest = buildManifest(pkg, entry, opts.withRuntime, files, srcCount, runtimeCount, runtimeMode);
     fs.writeFileSync(path.join(ROOT, 'BUILD.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     copyTree(files, staging, pkg, manifest);
     const stagingStats = verifyTree(staging, manifest, 'staging');
@@ -321,7 +349,7 @@ function main() {
     console.log(`[1/4] 入口 ${entryRel} OK`);
     console.log(`[2/4] import 图闭合 ${graph.modules}/${graph.modules} 模块`);
     console.log(`[3/4] src ${stagingStats.src}/${srcCount} 文件，BUILD.json ${manifest.files.length} 条 sha256`);
-    console.log(`[4/4] runtime ${stagingStats.runtime} 文件${opts.withRuntime ? '（>=130）' : '（no-runtime）'}`);
+    console.log(`[4/4] runtime ${stagingStats.runtime} 文件（${runtimeMode}）`);
 
     if (!opts.zip) {
       console.log(`PACK CHECK PASS (no-zip) staging=${staging}`);

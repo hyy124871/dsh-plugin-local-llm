@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 模块边界与循环依赖
+        run: node scripts/check-boundaries.mjs
+      - name: 隐私与安全
+        run: |
+          node scripts/test-privacy.mjs
+          node scripts/test-security.mjs
+      - name: 工程测试
+        run: node scripts/test-b10.mjs
+      - name: 客户端兼容
+        run: node scripts/test-client-compat.mjs
+      - name: 发布检查
+        run: node scripts/release-check.mjs
+      - name: 上传检查报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checklist
+          path: |
+            docs/release-checklist.md
+            docs/release-checklist.json

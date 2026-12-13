@@ -1,6 +1,6 @@
 # 安装「本地模型」插件
 
-当前版本：`1.0.5`。
+当前版本：`1.0.6-Beta`（GitHub Release 与本地 zip 均可用）。
 
 ## 你需要什么
 
@@ -9,10 +9,10 @@
 - 建议 16GB 内存；8GB 内存也能跑小模型，只是会慢一些。
 - 安装包自带运行引擎，不需要另装 Python、CUDA 或 ComfyUI。
 
-## 推荐安装：下载完整包
+## 推荐安装：默认包或完整包
 
 1. 打开 [最新 Release](https://github.com/hyy124871/dsh-plugin-local-llm/releases/latest)。
-2. 下载 `dsh-plugin-local-llm-1.0.5-with-runtime.zip`。
+2. 优先下载 `dsh-plugin-local-llm-1.0.6-Beta-stratum.zip`（默认包，内置 Stratum 文本引擎）；需要完全离线时再下 `dsh-plugin-local-llm-1.0.6-Beta-with-runtime.zip`（完整离线包，含 CPU/Vulkan/媒体/磁盘流式运行时）。
 3. 完全退出 `DeepSeek Harness.exe`。
 4. 解压并覆盖到下面的目录（没有就新建）：
 
@@ -23,13 +23,18 @@
 5. 启动 Harness，打开 **设置 → 插件**，确认「本地模型」已启用。
 6. 进入 **设置 → 本地模型**，下载一个模型并启动。
 
-完整包解压后大约 350MB，包含 CPU / Vulkan / 图片视频引擎。仓库同时提供不含运行时的精简包，适合已经自备引擎的用户。
+默认包只带 Stratum，llama.cpp / sd.cpp / FFmpeg 在「设置 → 本地模型 → 运行设置 → 驱动设置」按需下载；Magnitude / Tela 可在同页选择 zip 安装包。完整包带齐 CPU / Vulkan / 图片视频 / 新版 sd.cpp 引擎，解压后较大。两个包都不含模型权重。
 
 ## 从 GitHub 安装
 
+> 1.0.6-Beta 已发布 GitHub Release，tag 为 `v1.0.6-Beta`；`#v1.0.5` 只对应旧版，不要用它装新版。
+
+已发布 tag 的情况下：
+
 ```powershell
 cd "$env:USERPROFILE\.dsh\profiles\desktop"
-npm install github:hyy124871/dsh-plugin-local-llm#v1.0.5
+# 只对已存在的 Release tag 有效；1.0.6-Beta 也可用下面的本地 zip / 源码目录安装
+npm install github:hyy124871/dsh-plugin-local-llm#<已发布tag>
 ```
 
 ## 从源码目录安装
@@ -65,3 +70,4 @@ cmd /c mklink /J "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-plugin-lo
 ## 升级
 
 完全退出 Harness 后，用新包覆盖插件目录即可。模型、配置、聊天记录和生成结果都在数据目录里，不会被覆盖包删除。
+

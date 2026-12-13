@@ -27,6 +27,27 @@ export function budgetLevel(usedPct, { total = 0, used = 0 } = {}) {
   return 'ok';
 }
 
+function sectionTokens(report, used) {
+  const total = Number(used) || 0;
+  const raw = [
+    ['system', Number(report?.system?.afterChars ?? report?.system?.beforeChars) || 0],
+    ['history', Number(report?.history?.afterChars ?? report?.history?.beforeChars) || 0],
+    ['tools', Number(report?.tool?.afterChars ?? report?.tool?.beforeChars) || 0],
+  ];
+  const chars = raw.reduce((n, [, value]) => n + value, 0);
+  if (!chars || !total) return { system: 0, history: 0, tools: 0, sectionTotal: 0 };
+  let left = total;
+  const out = {};
+  raw.forEach(([key, value], index) => {
+    const n = index === raw.length - 1
+      ? left
+      : Math.max(0, Math.round((value / chars) * total));
+    out[key] = n;
+    left -= n;
+  });
+  return { ...out, sectionTotal: total };
+}
+
 export function budgetView({
   usedTokens = 0,
   outputTokens = 0,
@@ -35,6 +56,7 @@ export function budgetView({
   modelName = '',
   at = '',
   requested = false,
+  sections = null,
 } = {}) {
   const total = Math.max(0, Math.round(Number(contextLimit) || 0));
   const used = Math.max(0, Math.round(Number(usedTokens) || 0));
@@ -50,10 +72,12 @@ export function budgetView({
   const advice = total > 0 && usedPct >= BUDGET_WARN_PCT
     ? `建议新开会话或换长上下文模型（当前模型上限 ${formatTokenCount(total)}）`
     : '';
+  const pieces = sectionTokens(sections, used);
   return {
     total,
     used,
     reserved,
+    output: reserved,
     remaining,
     headroom,
     usedPct,
@@ -66,6 +90,14 @@ export function budgetView({
     modelName: String(modelName || ''),
     at: String(at || ''),
     requested: Boolean(requested || at),
+    system: pieces.system,
+    history: pieces.history,
+    tools: pieces.tools,
+    sections: {
+      system: pieces.system,
+      history: pieces.history,
+      tools: pieces.tools,
+    },
   };
 }
 

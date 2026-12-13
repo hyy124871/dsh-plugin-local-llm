@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, ensureDir, writeJsonAtomicSync } from './settings.mjs';
+import { summarizeMemory } from './fit.mjs';
 
 export const PROBE_CACHE_FILE = path.join(DATA_DIR, 'probe-cache.json');
 export const DEFAULT_PROBE_TIMEOUT_MS = 2000;
@@ -103,6 +104,16 @@ async function fetchModels(base, headers, timeoutMs) {
       return fetchJson(`${base}/models`, headers, timeoutMs);
     }
     throw e;
+  }
+}
+
+// /models 是 llama.cpp 的 memory 视图；/v1/models 不一定带 memory。
+// 这里单独取一次，失败不影响 /props 主探针。
+async function fetchMemoryModels(base, headers, timeoutMs) {
+  try {
+    return await fetchJson(`${base}/models`, headers, timeoutMs);
+  } catch {
+    return null;
   }
 }
 
@@ -285,6 +296,7 @@ export function mergeProbeCapabilities(base = {}, probe = {}) {
   if (probe.buildInfo) caps.buildInfo = probe.buildInfo;
   if (probe.totalSlots) caps.totalSlots = probe.totalSlots;
   if (probe.modalities && typeof probe.modalities === 'object') caps.modalities = probe.modalities;
+  if (probe.memory && typeof probe.memory === 'object') caps.memory = probe.memory;
   if (probe.modelStatus) caps.modelStatus = probe.modelStatus;
   if (Array.isArray(probe.inputModalities) && probe.inputModalities.length) caps.inputModalities = probe.inputModalities;
   if (probe.chatTemplateCaps && typeof probe.chatTemplateCaps === 'object') caps.chatTemplateCaps = probe.chatTemplateCaps;
@@ -356,6 +368,7 @@ function heuristicResult({ baseCapabilities, modelId, modelPath, reason, error, 
     modelStatus: '',
     inputModalities: [],
     totalSlots: 0,
+    memory: summarizeMemory(null),
     capabilities: heuristicCapabilities(baseCapabilities, reason, error),
   };
 }
@@ -368,6 +381,7 @@ function normalizeProbe(props, model, opts) {
   const nCtx = firstNumber(gen.n_ctx, props?.n_ctx);
   const nCtxTrain = firstNumber(gen.n_ctx_train, props?.n_ctx_train, model?.meta?.n_ctx_train, model?.n_ctx_train);
   const modalities = normalizeModalities(props, model);
+  const memory = summarizeMemory(opts.memoryModel?.memory || model?.memory || props?.memory);
   const supportsTools = firstBool(
     chatTemplateCaps.supports_tools,
     props?.supports_tools,
@@ -409,6 +423,7 @@ function normalizeProbe(props, model, opts) {
     modelStatus: modelStatusOf(model),
     inputModalities: modalities.inputModalities,
     totalSlots: firstNumber(props?.total_slots, gen?.total_slots) || 1,
+    memory,
     reasoningEffortLevels: Array.isArray(reasoningEffortLevels) ? reasoningEffortLevels : [],
     reasoningEffortRejected: props?.reasoning_effort_rejected || [],
   };
@@ -490,10 +505,14 @@ export async function probeLlamaServer(opts = {}) {
     } catch (e) {
       modelsError = e instanceof ProbeError ? e.reason : classifyFetchError(e);
     }
+    // memory 单独取；/v1/models 的 200 响应不一定包含它。
+    const memoryJson = await fetchMemoryModels(base, headers, remaining());
 
     const model = firstModel(modelsJson);
-    const normalized = normalizeProbe(props, model, { modelId, modelPath });
+    const memoryModel = firstModel(memoryJson) || memoryJson || null;
+    const normalized = normalizeProbe(props, model, { modelId, modelPath, memoryModel });
     normalized.modelsError = modelsError;
+    normalized.memoryError = memoryJson ? '' : 'memory-unavailable';
     normalized.capabilities = mergeProbeCapabilities(baseCapabilities, normalized);
     writeProbeCache(normalized);
     return normalized;

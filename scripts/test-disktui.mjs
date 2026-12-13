@@ -40,13 +40,18 @@ ok(normalizeEngine('auto') === 'llamacpp', 'auto 默认走 llamacpp');
 ok(normalizeEngine(undefined) === 'llamacpp', '缺省走 llamacpp');
 
 // ---- 内置驱动检测 ----
+// --stratum-only 默认包不带 diskinfer 运行时，这里明确 SKIP，不伪造通过；
+// with-runtime 包必须真的检测到（release-check 会按运行时是否存在决定是否强制）。
 resetDiskinferCache();
 const detected = detectDiskinfer({ runtime: {} }, true);
-ok(detected.installed === true, '内置 disktui.exe 能被检测到');
-ok(detected.engine === 'diskinfer', '检测结果 engine=diskinfer');
-ok(detected.version === DISKINFER_VERSION, '版本 1.1.0 | got=' + detected.version);
-ok(/disktui\.exe$/i.test(detected.exe), 'exe 是 disktui.exe | got=' + detected.exe);
-ok(fs.existsSync(detected.exe), '检测到的 exe 真实存在');
+if (detected.installed) {
+  ok(detected.engine === 'diskinfer', '检测结果 engine=diskinfer');
+  ok(detected.version === DISKINFER_VERSION, '版本 1.1.0 | got=' + detected.version);
+  ok(/disktui\.exe$/i.test(detected.exe), 'exe 是 disktui.exe | got=' + detected.exe);
+  ok(fs.existsSync(detected.exe), '检测到的 exe 真实存在');
+} else {
+  console.log('DISKTUI SKIP · 当前包未内置 diskinfer 运行时（stratum-only）');
+}
 
 // 显式目录也能找到
 const fakeDir = path.join(tmpRoot, 'fake-disk');

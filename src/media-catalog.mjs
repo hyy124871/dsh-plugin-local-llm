@@ -336,6 +336,156 @@ export const MEDIA_FAMILIES = [
       c('Comfy-Org/MiniMax-H3', 'loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors', 'loras', 1.82, 'Ref2V Turbo LoRA'),
     ],
   },
+
+  // ---------- 2026-12：sd.cpp 新增架构（HunyuanVideo 1.5 / Ming-Image / SenseNova） ----------
+  // 运行时升级到 sd.cpp master-1232 后，下面这些架构由自带 sd-cli 直接加载，不依赖 ComfyUI。
+  {
+    id: 'sensenova-u1.6-8b-int8',
+    name: 'SenseNova U1.6 Lite 8B（int8 单文件）',
+    vendor: 'SenseNova',
+    kind: 'image',
+    params: '8B MoT',
+    mode: 'T2I / 原生 4K',
+    precision: 'INT8 ConvRot W8A8',
+    distilled: false,
+    totalGB: 18.42,
+    minVramGB: 24,
+    recommendedVramGB: 32,
+    repo: 'Comfy-Org/SenseNova-U1',
+    license: 'Apache-2.0',
+    homepage: 'https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT',
+    tags: ['统一理解生成', '信息图/海报', '8 步 LoRA', 'sd.cpp 自带引擎'],
+    note: '商汤 U1 Lite 系列 8B 统一模型，单文件 int8 约 17.6GB；擅长中文信息图、海报排版。sd.cpp 2026-12 起支持 SenseNova U1 架构，本次用单文件 --model 实验加载；正式 U1.5 是 8 个 shard 的 35GB 目录，插件当前按单文件归档。',
+    components: [
+      c('Comfy-Org/SenseNova-U1', 'checkpoints/sensenova_u1.6_8b_mot_int8_convrot.safetensors', 'checkpoints', 17.6, 'U1.6 8B 主模型 int8'),
+      c('Comfy-Org/SenseNova-U1', 'loras/sensenova_u1.6_8b_mot_8step_lora_bf16.safetensors', 'loras', 0.815, '8 步加速 LoRA', { optional: true }),
+    ],
+  },
+  {
+    id: 'ming-image-0.2-design-int8',
+    name: 'Ming-Image 0.2 Design（int8）',
+    vendor: 'Ming',
+    kind: 'image',
+    params: '6B DiT',
+    mode: 'T2I / 海报设计 / 透明背景',
+    precision: 'INT8 ConvRot',
+    distilled: false,
+    totalGB: 25.94,
+    minVramGB: 16,
+    recommendedVramGB: 24,
+    repo: 'Comfy-Org/Ming-Image',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/inclusionAI/Ming-Image-0.2-Design',
+    tags: ['2048×2048', 'RGBA 透明底', '中文排版', 'sd.cpp 自带引擎'],
+    note: '蚂蚁 inclusionAI 的 6B DiT 设计模型，原生 2048×2048，支持 RGBA 透明背景。sd.cpp 已实现 Ming-Image 加载器（官方文档按 0.1 写），0.2 需要 tokenizer.json + Ling mini 文本编码器，属于实验档；失败会明确报 sd-cli 退出码。',
+    components: [
+      c('Comfy-Org/Ming-Image', 'ming_image_0.2_design_int8_convrot.safetensors', 'diffusion_models', 6.18, 'Design 主模型 int8'),
+      c('Comfy-Org/Ming-Image', 'ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors', 'text_encoders', 19.51, 'Ling mini 文本编码器'),
+      c('Comfy-Org/Ming-Image', 'ming_image_vae_bf16.safetensors', 'vae', 0.25, 'Ming VAE'),
+      c('inclusionAI/Ming-Image-0.2-Design', 'mllm/tokenizer.json', 'tokenizers', 0.001, 'Ling tokenizer'),
+    ],
+  },
+  {
+    id: 'hunyuanvideo-1.5-720p-t2v',
+    name: 'HunyuanVideo 1.5 720p T2V',
+    vendor: 'Tencent',
+    kind: 'video',
+    params: '8.3B',
+    mode: 'T2V',
+    precision: 'fp16',
+    distilled: false,
+    totalGB: 27.19,
+    minVramGB: 14,
+    recommendedVramGB: 24,
+    repo: 'Comfy-Org/HunyuanVideo_1.5_repackaged',
+    license: 'Tencent Hunyuan Community',
+    homepage: 'https://huggingface.co/tencent/HunyuanVideo-1.5',
+    tags: ['8.3B 轻量', '720p/121 帧', '中英文字幕', 'sd.cpp 自带引擎'],
+    note: '腾讯 8.3B 轻量视频模型，720p、121 帧约 5 秒；SSTA 稀疏注意力比 FlashAttention-3 快约 1.87×。sd.cpp 2026-12 起原生支持 T2V/I2V，14GB 显存可 offload。',
+    components: [
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/diffusion_models/hunyuanvideo1.5_720p_t2v_fp16.safetensors', 'diffusion_models', 15.51, '720p T2V 主模型'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors', 'text_encoders', 8.74, 'Qwen2.5-VL 7B 编码器'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors', 'text_encoders', 0.418, 'ByT5 字形编码器'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/vae/hunyuanvideo15_vae_fp16.safetensors', 'vae', 2.52, '3D 因果 VAE'),
+    ],
+  },
+  {
+    id: 'hunyuanvideo-1.5-720p-i2v',
+    name: 'HunyuanVideo 1.5 720p I2V',
+    vendor: 'Tencent',
+    kind: 'video',
+    params: '8.3B',
+    mode: 'I2V',
+    precision: 'fp16',
+    distilled: false,
+    totalGB: 28.05,
+    minVramGB: 14,
+    recommendedVramGB: 24,
+    repo: 'Comfy-Org/HunyuanVideo_1.5_repackaged',
+    license: 'Tencent Hunyuan Community',
+    homepage: 'https://huggingface.co/tencent/HunyuanVideo-1.5',
+    tags: ['首帧生视频', '高图视一致性', '720p/121 帧', 'sd.cpp 自带引擎'],
+    note: 'HunyuanVideo 1.5 图生视频档，额外需要 SigCLIP 视觉编码器；严格保持输入图色调与人物外形。sd.cpp 通过 -i 首帧接入，14GB 显存可 offload。',
+    components: [
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/diffusion_models/hunyuanvideo1.5_720p_i2v_fp16.safetensors', 'diffusion_models', 15.51, '720p I2V 主模型'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors', 'text_encoders', 8.74, 'Qwen2.5-VL 7B 编码器'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors', 'text_encoders', 0.418, 'ByT5 字形编码器'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/vae/hunyuanvideo15_vae_fp16.safetensors', 'vae', 2.52, '3D 因果 VAE'),
+      c('Comfy-Org/HunyuanVideo_1.5_repackaged', 'split_files/clip_vision/sigclip_vision_patch14_384.safetensors', 'clip_vision', 0.86, 'SigCLIP 视觉编码器'),
+    ],
+  },
+  {
+    id: 'longcat-video-ti2v-fp8',
+    name: 'LongCat-Video TI2V 13.6B（fp8）',
+    vendor: 'Meituan',
+    kind: 'video',
+    params: '13.6B',
+    mode: 'T2V / I2V / 视频续写',
+    precision: 'fp8_e4m3fn + distill LoRA',
+    distilled: true,
+    totalGB: 23.27,
+    minVramGB: 12,
+    recommendedVramGB: 24,
+    repo: 'Kijai/LongCat-Video_comfy',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/Kijai/LongCat-Video_comfy',
+    runnable: false,
+    tags: ['13.6B', '720p/30fps', '分钟级续写', '仅下载归档'],
+    note: '美团 LongCat-Video 统一 T2V/I2V/续写模型，13.6B，720p 30fps；fp8 主模型 + Wan2.1 VAE/UMT5 + 蒸馏 LoRA 约 23GB。sd.cpp 目前只支持 LongCat-Image，尚未支持 LongCat-Video 视频架构，因此本档只做下载归档，不冒充可运行。',
+    components: [
+      c('Kijai/LongCat-Video_comfy', 'LongCat_TI2V_comfy_fp8_e4m3fn_scaled_KJ.safetensors', 'diffusion_models', 15.5, 'LongCat TI2V fp8'),
+      c('Comfy-Org/Wan_2.1_ComfyUI_repackaged', 'split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors', 'text_encoders', 6.27, 'UMT5 文本编码器'),
+      c('Comfy-Org/Wan_2.1_ComfyUI_repackaged', 'split_files/vae/wan_2.1_vae.safetensors', 'vae', 0.242, 'Wan 2.1 VAE'),
+      c('Kijai/LongCat-Video_comfy', 'LongCat_distill_lora_alpha64_bf16.safetensors', 'loras', 1.26, '蒸馏 LoRA'),
+    ],
+  },
+  {
+    id: 'longcat-video-avatar-1.6',
+    name: 'LongCat-Video Avatar 1.6',
+    vendor: 'Meituan',
+    kind: 'video',
+    params: '13.6B',
+    mode: '音频驱动数字人',
+    precision: 'int8 ConvRot + DMD LoRA',
+    distilled: true,
+    totalGB: 24.04,
+    minVramGB: 12,
+    recommendedVramGB: 24,
+    repo: 'Comfy-Org/LongCat-Video-Avatar',
+    license: 'MIT',
+    homepage: 'https://huggingface.co/Comfy-Org/LongCat-Video-Avatar',
+    runnable: false,
+    tags: ['数字人', '口型同步', '8 步 DMD', '仅下载归档'],
+    note: '美团音频驱动数字人 1.6，int8 主模型约 14.9GB，配 DMD 8 步 LoRA、Whisper 音频编码器和 Wan2.1 VAE。sd.cpp 暂未实现 LongCat-Video/Avatar 视频推理，本档只做下载归档。',
+    components: [
+      c('Comfy-Org/LongCat-Video-Avatar', 'diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors', 'diffusion_models', 14.9, 'Avatar 1.6 主模型'),
+      c('Comfy-Org/LongCat-Video-Avatar', 'loras/longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors', 'loras', 1.2, 'DMD 加速 LoRA'),
+      c('Comfy-Org/LongCat-Video-Avatar', 'loras/longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors', 'loras', 1.2, 'OPSD LoRA'),
+      c('Comfy-Org/LongCat-Video-Avatar', 'text_encoders/umt5_xxl_int8_convrot.safetensors', 'text_encoders', 5.3, 'UMT5 文本编码器'),
+      c('Comfy-Org/LongCat-Video-Avatar', 'audio_encoders/whisper_large_v3_encoder_fp16.safetensors', 'audio_encoders', 1.2, 'Whisper 音频编码器'),
+      c('Comfy-Org/LongCat-Video-Avatar', 'vae/wan_2.1_vae.safetensors', 'vae', 0.242, 'Wan 2.1 VAE'),
+    ],
+  },
 ];
 
 export function findMediaFamily(id) {
@@ -359,6 +509,8 @@ export function mediaInputMode(family) {
   if (id === 'minimax-h3-fl2va-pruned-int8' || id === 'minimax-h3-turbo-8step') return 'first-last';
   if (id === 'minimax-h3-ref2va-turbo') return 'reference';
   if (id === 'wan2.2-animate-14b') return 'reference-video';
+  // HunyuanVideo 1.5 I2V / LongCat TI2V 都吃首帧。
+  if (id === 'hunyuanvideo-1.5-720p-i2v' || id === 'longcat-video-ti2v-fp8' || id === 'longcat-video-avatar-1.6') return 'first';
   return 'none';
 }
 
@@ -370,6 +522,10 @@ export function mediaDefaultSteps(family) {
   if (id === 'animatediff-sd15-v2') return 12;
   if (id === 'qwen-image-2.1-turbo-8step' || id === 'qwen-image-2.1-lightning-8step') return 8;
   if (id.startsWith('qwen-image')) return 20;
+  if (id === 'sensenova-u1.6-8b-int8') return 50;
+  if (id === 'ming-image-0.2-design-int8') return 12;
+  if (id === 'hunyuanvideo-1.5-720p-t2v' || id === 'hunyuanvideo-1.5-720p-i2v') return 30;
+  if (id === 'longcat-video-ti2v-fp8' || id === 'longcat-video-avatar-1.6') return 8;
   if (id === 'minimax-h3-turbo-8step') return 8;
   if (id === 'minimax-h3-ref2va-turbo') return 4;
   if (id.includes('4step') || id.includes('4-step') || id.includes('i2v-14b-q4km')) return 4;
@@ -382,12 +538,16 @@ export function mediaDefaultFrames(family) {
   const id = typeof family === 'string' ? family : family && family.id;
   // H3 的帧数需要满足 (N-5) % 17 == 0；22 帧是 24fps 下最短的合法档位。
   if (id && id.includes('minimax-h3')) return 22;
+  // HunyuanVideo 1.5 / LongCat 官方模板都是 121 帧（5 秒 / 4 秒左右）。
+  if (id && (id.startsWith('hunyuanvideo-1.5') || id.startsWith('longcat-video'))) return 121;
   return 16;
 }
 
 export function mediaDefaultFps(family) {
   const id = typeof family === 'string' ? family : family && family.id;
   if (id && id.includes('minimax-h3')) return 24;
+  if (id && id.startsWith('hunyuanvideo-1.5')) return 24;
+  if (id && id.startsWith('longcat-video')) return 30;
   return 16;
 }
 

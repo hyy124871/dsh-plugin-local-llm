@@ -6,24 +6,29 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { loadConfig, patchConfig, readCatalogCache, DATA_DIR } from './settings.mjs';
+import { scanSensitive, parseWordList, DEFAULT_SENSITIVE_WORDS } from './privacy.mjs';
+import { audit } from './security.mjs';
 import { allFamilies } from './catalog.mjs';
 import { scanModels } from './download.mjs';
-import { startServer, stopServer, serverStatus, adoptServer, apiBase, baseUrl, healthCheck } from './runtime.mjs';
+import { startServer, stopServer, restartServer, serverStatus, adoptServer, apiBase, baseUrl, healthCheck } from './runtime.mjs';
 import { generateMedia, mediaEngineStatus, mediaOutputPath, mediaOutputMime, mediaModelList } from './media-engine.mjs';
 import { capabilitiesFor, routeDecision, effectiveCapabilities, estimateTokens, outputCeilingFor } from './capabilities.mjs';
 import { resolveTokenCount, applyPreciseTokens, shouldProbeForContext } from './tokens.mjs';
-import { sectionBudgets, compactMessageSections, buildCompactionReport, hardClampMessages } from './compact.mjs';
+import { sectionBudgets, compactMessageSections, compactOptions, buildCompactionReport, hardClampMessages, injectPinsAndMemory, dedupeToolMessages } from './compact.mjs';
 import { toolBridgePrompt, parseToolCalls, validateJsonSchema, compactMessages, newToolCallId } from './supply.mjs';
 import { isCodeRequest, codePromptFromMessages, detectLanguage, extractCode, codeFileName, codePreview, CODE_SYSTEM } from './codegen.mjs';
 import { localError, classifyUpstream } from './errors.mjs';
 import { saveReplay } from './replay.mjs';
 import { ragPrompt } from './rag.mjs';
 import { repoMapPrompt } from './repomap.mjs';
+import { ngramAdvice, parseSpecMetrics, specWindow, specFromTimings } from './spec.mjs';
 import * as metrics from './metrics.mjs';
 import { resetWriteStatus, feedWriteToolCall, finishWriteStatus, failWriteStatus, writeStatusSnapshot } from './write-monitor.mjs';
+import { effectiveMaxConcurrent, createSlotPool } from './parallel.mjs';
 
 let gateway = null;
 let gatewayError = null;
@@ -38,78 +43,79 @@ let releaseMaintenance = null;
 // 连续对话时不要每个请求都重跑 adoptServer + /health：命中近期健康缓存直接转发，
 // 这是首 token 之外最容易造成“每轮都慢半拍”的地方。
 let lastHealth = { port: 0, modelPath: '', pid: 0, modelId: '', at: 0, ok: false };
-// 同一台机器只有一个 llama-server 串行槽；并发请求先排队，避免把 2GB 显存打爆。
-let queueWaiting = 0;
-let queueRunning = 0;
-const queueWaiters = [];
-let queueTimedOut = 0;
-let lastServedLabel = '';
-const fairServed = new Map();
+// 切换模型后的第一次请求要加载/预热新 server，首 token 会明显慢于稳态；
+// 这段时间不能用 60 秒的常规阈值，否则用户刚切到 2B 就被中止。
+let lastSwitchAt = 0;
+// W2-D2：并发槽位独立成小对象，网关上限默认跟随服务端 --parallel/total_slots。
+const slotPool = createSlotPool();
 // D4：面板「三段占用条」只需要最近一次请求的压缩结果，保留在进程内即可。
 let lastCompaction = null;
+const COMPACT_LOG_FILE = path.join(DATA_DIR, 'compact-log.json');
+
+function appendCompactLog(report, beforeMessages, afterMessages) {
+  if (!report || !report.changed) return null;
+  try {
+    let list = [];
+    try { list = JSON.parse(fs.readFileSync(COMPACT_LOG_FILE, 'utf8')); } catch { list = []; }
+    if (!Array.isArray(list)) list = [];
+    const row = {
+      at: new Date().toISOString(),
+      beforeChars: report.totalBefore,
+      afterChars: report.totalAfter,
+      keptPct: report.totalBefore ? Math.round((report.totalAfter / report.totalBefore) * 1000) / 10 : 100,
+      droppedSegments: ['system', 'history', 'tool'].filter((k) => report[k]?.compacted),
+      sections: {
+        system: { before: report.system?.beforeChars || 0, after: report.system?.afterChars || 0 },
+        history: { before: report.history?.beforeChars || 0, after: report.history?.afterChars || 0, droppedMessages: report.history?.droppedMessages || 0 },
+        tool: { before: report.tool?.beforeChars || 0, after: report.tool?.afterChars || 0, truncatedMessages: report.tool?.truncatedMessages || 0 },
+      },
+      messageCountBefore: Array.isArray(beforeMessages) ? beforeMessages.length : 0,
+      messageCountAfter: Array.isArray(afterMessages) ? afterMessages.length : 0,
+    };
+    list.push(row);
+    while (list.length > 20) list.shift();
+    fs.writeFileSync(COMPACT_LOG_FILE, JSON.stringify(list, null, 2));
+    return row;
+  } catch { return null; }
+}
+
+export function compactLogList(limit = 20) {
+  try {
+    const list = JSON.parse(fs.readFileSync(COMPACT_LOG_FILE, 'utf8'));
+    return Array.isArray(list) ? list.slice(-limit).reverse() : [];
+  } catch { return []; }
+}
 // D5：「上下文预算」需要最近一次请求的输入 token 与输出预算，且必须与
 // stats.estimatedTokens 同源——这里只存快照，不再二次估算。
 let lastRequest = null;
 
-function maxConcurrent(cfg) {
-  return Math.max(1, Math.min(8, Number(cfg.gateway?.maxConcurrent) || 1));
+function maxConcurrent(cfg, st = null) {
+  const status = st || serverStatus();
+  return effectiveMaxConcurrent(cfg.gateway || {}, Number(status?.parallel) || 0).value;
 }
 
 function cfgFair() {
   try { return loadConfig().lab?.fairness !== false; } catch { return true; }
 }
 
-function acquireQueueSlot(cfg, label = '') {
+async function acquireQueueSlot(cfg, label = '') {
   const limit = maxConcurrent(cfg);
-  if (queueRunning < limit) {
-    queueRunning += 1;
-    if (label) fairServed.set(label, (fairServed.get(label) || 0) + 1);
-    return Promise.resolve(true);
-  }
-  const waitMs = Math.max(3000, Number(cfg.gateway?.queueTimeoutMs) || 30000);
-  return new Promise((resolve) => {
-    const entry = { resolve, timer: null, done: false, label: String(label || '') };
-    entry.timer = setTimeout(() => {
-      if (entry.done) return;
-      entry.done = true;
-      const idx = queueWaiters.indexOf(entry);
-      if (idx >= 0) queueWaiters.splice(idx, 1);
-      queueWaiting = queueWaiters.length;
-      queueTimedOut += 1;
-      metrics.recordQueueReject();
-      resolve(false);
-    }, waitMs);
-    queueWaiters.push(entry);
-    queueWaiting = queueWaiters.length;
+  const slot = await slotPool.acquire({
+    limit,
+    timeoutMs: Math.max(3000, Number(cfg.gateway?.queueTimeoutMs) || 30000),
+    label,
+    fair: cfgFair(),
   });
+  if (!slot) metrics.recordQueueReject();
+  return slot;
 }
 
 function releaseQueueSlot() {
-  let next = null;
-  if (cfgFair()) {
-    // 会话亲和公平：优先挑和上一次不同 label 的队首，避免一个长会话占满队列。
-    const idx = queueWaiters.findIndex((x) => x.label && x.label !== lastServedLabel);
-    next = idx >= 0 ? queueWaiters.splice(idx, 1)[0] : queueWaiters.shift();
-  } else {
-    next = queueWaiters.shift();
-  }
-  queueWaiting = queueWaiters.length;
-  if (next) {
-    if (next.done) return releaseQueueSlot();
-    next.done = true;
-    clearTimeout(next.timer);
-    if (next.label) {
-      lastServedLabel = next.label;
-      fairServed.set(next.label, (fairServed.get(next.label) || 0) + 1);
-    }
-    next.resolve(true);
-  } else {
-    queueRunning = Math.max(0, queueRunning - 1);
-  }
+  slotPool.release({ fair: cfgFair() });
 }
 
 export function gatewayQueueInfo() {
-  return { running: queueRunning, waiting: queueWaiting, timedOut: queueTimedOut, fairness: cfgFair(), byLabel: Object.fromEntries(fairServed) };
+  return slotPool.stats();
 }
 
 /** 模型切换期间先关门：新请求排到 barrier 后面，避免请求刚拿到旧 server 就被换模型打断。 */
@@ -154,6 +160,25 @@ function json(res, code, obj) {
     'access-control-allow-origin': '*',
   });
   res.end(body);
+}
+
+/** 8 位 base36 请求 ID；调用方带了合法 X-Request-Id 就沿用，便于跨网关/上游串联。 */
+function makeRequestId() {
+  const raw = crypto.randomBytes(6).toString('hex');
+  let n = BigInt('0x' + raw);
+  let out = '';
+  const chars = '0123456789abcdefghijklmnopqrstuvwxyz';
+  while (out.length < 8) {
+    out = chars[Number(n % 36n)] + out;
+    n /= 36n;
+  }
+  return out;
+}
+
+function requestIdFrom(req) {
+  const raw = String(req?.headers?.['x-request-id'] || '').trim();
+  if (/^[a-z0-9][a-z0-9._:-]{3,63}$/i.test(raw)) return raw.slice(0, 64);
+  return makeRequestId();
 }
 
 function readBody(req, limit = 64 * 1024 * 1024) {
@@ -946,9 +971,12 @@ export function preparePayload(body, cfg, st) {
   // D4：先按三段预算做一次“只压超限段”的预处理，再判断是否进入整体精简。
   // 这样一段 20K 的工具结果不会连带砍掉系统提示和最近对话。
   const budgets = sectionBudgets(cfg, Number(st.ctx) || 8192);
-  const sectionPass = compactMessageSections(originalMessages, budgets);
-  const messages = sectionPass.messages;
+  const dedupePass = dedupeToolMessages(originalMessages);
+  const dedupedToolCount = dedupePass.deduped;
+  const sectionPass = compactMessageSections(dedupePass.messages, budgets, compactOptions(cfg));
+  const messages = injectPinsAndMemory(sectionPass.messages, cfg);
   const sectionTrimmed = sectionPass.report.changed;
+  if (sectionTrimmed) appendCompactLog(sectionPass.report, originalMessages, messages);
   const originalChars = JSON.stringify({ messages: originalMessages, tools }).length;
   const workingChars = JSON.stringify({ messages, tools }).length;
   // D2：运行时 /input_tokens 已给出精确值时，覆盖字符估算再做压缩与预算判定，
@@ -1014,7 +1042,15 @@ export function preparePayload(body, cfg, st) {
     at: new Date().toISOString(),
     model: st.modelName,
     originalChars,
+    sections: {
+      system: sectionPass.report.system,
+      history: sectionPass.report.history,
+      tool: sectionPass.report.tool,
+      totalBefore: sectionPass.report.totalBefore,
+      totalAfter: sectionPass.report.totalAfter,
+    },
     tools: tools.length,
+    deduped: dedupedToolCount,
     messages: messages.length,
     lean: false,
     leanChars: originalChars,
@@ -1023,6 +1059,10 @@ export function preparePayload(body, cfg, st) {
     contextBudget: Math.floor(ctx * 0.8),
     inputBudget,
     leanRatio,
+    // W2-D1：让 stats 也能解释本次上下文/显存是谁决定的。
+    fitSource: st.fit?.source || '',
+    fitMode: st.fit?.mode || '',
+    fitReason: st.fit?.reason || '',
     droppedCatalog: 0,
     droppedContext: 0,
     droppedToolMessages: 0,
@@ -1137,7 +1177,7 @@ export function preparePayload(body, cfg, st) {
     const sourceMessages = canTools
       ? normalizeToolProtocol(payload.messages)
       : bridgeToolHistory(payload.messages);
-    const finalSection = compactMessageSections(sourceMessages, budgets, { reserveSystemTailChars: bridgeText.length });
+    const finalSection = compactMessageSections(sourceMessages, budgets, compactOptions(cfg, { reserveSystemTailChars: bridgeText.length }));
     const finalMessages = finalSection.report.changed ? finalSection.messages : sourceMessages;
     // 非精简路径同样要满足 Qwen 模板约束：所有 system/developer 只留在 messages[0]，
     // 且孤儿 tool 消息不能直接发给 llama-server。
@@ -1166,6 +1206,15 @@ export function preparePayload(body, cfg, st) {
     }
     if (Object.prototype.hasOwnProperty.call(payload, 'max_completion_tokens')) {
       payload.max_completion_tokens = payload.max_tokens;
+    }
+    // 压缩/精简后不再无条件关缓存：llama.cpp 的 LCP 前缀匹配本身就能处理“上一轮更长、
+    // 这一轮变短”的情况，关掉缓存等于每轮全量 prefill（实测 11K token 要 84 秒）。
+    // 只有真出现 decode 失败才降级，窗口内所有请求关缓存（见 shouldBypassCache）。
+    const bypass = shouldBypassCache(cfg, st);
+    if (bypass) {
+      payload.cache_prompt = false;
+      stats.cacheBypass = bypass;
+      stats.cachePrompt = false;
     }
     return { payload, stats };
   }
@@ -1274,7 +1323,7 @@ export function preparePayload(body, cfg, st) {
   }
   // 精简模式也可能因为注入 guard / 工具桥把 system 顶过预算；统一走三段压缩，
   // 仍然只压超限段（history 超限时保留最近两轮）。
-  const leanSection = compactMessageSections(orderedMessages, budgets, { reserveSystemTailChars: bridgeEnabled ? bridgeText.length : 0 });
+  const leanSection = compactMessageSections(orderedMessages, budgets, compactOptions(cfg, { reserveSystemTailChars: bridgeEnabled ? bridgeText.length : 0 }));
   // 压缩本身不动 system 下标，但工具单元/注入消息可能再次带入 system；
   // 发请求前统一做一次顺序归一化，保证模板永远只看到 messages[0] 的 system。
   const compactedLean = leanSection.report.changed ? leanSection.messages : orderedMessages;
@@ -1324,6 +1373,14 @@ export function preparePayload(body, cfg, st) {
   }));
   if (Object.prototype.hasOwnProperty.call(payload, 'max_completion_tokens')) {
     payload.max_completion_tokens = payload.max_tokens;
+  }
+  // 精简路径每次都重排/裁剪历史。llama.cpp 侧靠 LCP 复用前缀，保留缓存；
+  // 只在 decode 降级窗口 / Stratum / 显式开关时才关，换取一次干净 prefill。
+  const bypass = shouldBypassCache(cfg, st);
+  if (bypass) {
+    payload.cache_prompt = false;
+    stats.cacheBypass = bypass;
+    stats.cachePrompt = false;
   }
   return { payload, stats };
 }
@@ -1406,6 +1463,10 @@ function findModel(cfg, wanted) {
   const raw = String(wanted || '').trim();
   let hit = records.find((r) => r.modelId === raw || r.quantId === raw || r.familyId + '/' + r.quantId === raw);
   if (!hit && raw) {
+    const aliasId = Object.keys(cfg.modelAliases || {}).find((id) => String(cfg.modelAliases[id]).trim().toLowerCase() === raw.toLowerCase());
+    if (aliasId) hit = records.find((r) => r.modelId === aliasId);
+  }
+  if (!hit && raw) {
     const lower = raw.toLowerCase();
     hit = records.find((r) => (r.modelId || '').toLowerCase() === lower || (r.label || '').toLowerCase() === lower || (r.familyName + ' ' + r.label).toLowerCase() === lower);
   }
@@ -1462,8 +1523,167 @@ async function ensureModel(cfg, rec) {
     if (!samePath && switchHandler) {
       await switchHandler(rec.modelId, server).catch(() => {});
     }
+    if (!samePath) lastSwitchAt = Date.now();
     return server;
   });
+}
+
+async function resetUpstreamSlot(st, cfg) {
+  if (!st?.port) return false;
+  const base = `http://127.0.0.1:${st.port}`;
+  const headers = { authorization: `Bearer ${cfg.apiKey || 'llm-local'}` };
+  try {
+    const slots = await fetch(base + '/slots', { headers, signal: AbortSignal.timeout(2500) });
+    if (!slots.ok) return false;
+    const list = await slots.json().catch(() => null);
+    const id = Number(Array.isArray(list) ? (list[0]?.id ?? list[0]?.slot_id ?? 0) : 0) || 0;
+    for (const action of ['erase', 'reset']) {
+      try {
+        const r = await fetch(`${base}/slots/${id}?action=${action}`, {
+          method: 'POST', headers, signal: AbortSignal.timeout(3000),
+        });
+        if (r.ok) return true;
+      } catch { /* try next action */ }
+    }
+  } catch { /* server may be busy */ }
+  return false;
+}
+
+function isDecodeFailureText(text) {
+  const raw = String(text || '');
+  // 上游可能把中文错误序列化成 \u5931\u8d25，直接正则匹配不到；先还原再判断。
+  const decoded = raw.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return /decode\s*失败|decode.*failed|failed to initialize batch|inconsistent sequence positions/i.test(decoded);
+}
+
+/** 取对话里真正给模型看的文本：字符串或 content parts 里的 text。 */
+function messagePlainText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((p) => p && p.type === 'text').map((p) => String(p.text || '')).join('\n');
+}
+
+/**
+ * 敏感词/未成年人模式：以前 scanSensitive 只有定义和测试引用，生产链路从不调用，
+ * 面板写了“启用敏感词提示”但完全不生效（BUG-07）。这里在网关入口真正拦输入。
+ */
+function sensitiveGuard(cfg = {}, messages = []) {
+  const minor = cfg.privacy?.minorMode === true;
+  const on = minor || cfg.privacy?.sensitiveFilter === true;
+  if (!on) return { blocked: false, count: 0, reason: '' };
+  let words = parseWordList(cfg.privacy?.sensitiveWords || '');
+  if (!words.length && minor) words = DEFAULT_SENSITIVE_WORDS;
+  if (!words.length) return { blocked: false, count: 0, reason: '' };
+  const text = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && m.role === 'user')
+    .map((m) => messagePlainText(m.content))
+    .join('\n');
+  const scan = scanSensitive(text, words);
+  return {
+    blocked: scan.count > 0,
+    count: scan.count,
+    reason: scan.count > 0 ? `输入命中敏感词 ${scan.count} 处，已按隐私设置拦截；可在「隐私与数据」调整敏感词列表。` : '',
+  };
+}
+
+/** SSE delta 是否已经代表“模型开始产出”：正文、思考、工具调用都算。 */
+function hasFirstTokenSignal(delta = {}) {
+  if (String(delta.content || '')) return true;
+  if (String(delta.reasoning_content || '')) return true;
+  return Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+}
+
+/** 首 token 预算：长 prompt 与刚切换/刚启动的 server 放宽，避免误杀慢 prefill。 */
+function firstTokenBudgetSec(cfg = {}, payload = {}, coldStart = false) {
+  const configured = Number(cfg.gateway?.firstTokenTimeoutSec) || 60;
+  // BUG-02：Harness 的 30+ 工具目录本身就有 2 万多 token，只算 messages 会把
+  // 预算压到 60 秒，真实 prefill 要 200 秒，必然被首 token 计时器误杀。
+  const promptTokens = approxTokens(JSON.stringify(payload.messages || []))
+    + approxTokens(JSON.stringify(payload.tools || []));
+  const prefillSec = Math.ceil(promptTokens / 120) + 20;
+  return Math.min(600, Math.max(30, configured, prefillSec, coldStart ? 300 : 0));
+}
+
+// 命中一次 decode 失败后，在窗口期内把同一模型/端口的 cache_prompt 关掉：
+// 坏掉的 slot KV 会被同一段前缀反复复用，不关的话每轮都要重启一次 server。
+// 窗口必须绑 modelId:port —— 否则模型 A 撞坏 KV 后切到模型 B，B 冷 KV 也会
+// 白关 120 秒缓存（BUG-05）。
+let cacheDegrade = { until: 0, key: '' };
+
+function cacheDegradeSec(cfg = {}) {
+  const n = Number(cfg.gateway?.cacheDegradeSec);
+  return Number.isFinite(n) ? Math.max(0, Math.min(3600, n)) : 120;
+}
+
+function cacheDegradeKey(st = null) {
+  return `${st?.modelId || ''}:${st?.port || 0}`;
+}
+
+function markCacheDegrade(cfg = {}, st = null) {
+  const sec = cacheDegradeSec(cfg);
+  const until = sec > 0 ? Date.now() + sec * 1000 : 0;
+  cacheDegrade = { until, key: until ? cacheDegradeKey(st) : '' };
+  return until;
+}
+
+function cacheDegraded(st = null) {
+  return cacheDegrade.until > 0 && Date.now() < cacheDegrade.until
+    && cacheDegrade.key === cacheDegradeKey(st);
+}
+
+/**
+ * 压缩/精简之后是否仍要主动关掉 prompt cache。
+ * 返回空串表示保留缓存（默认）；返回原因串表示关缓存并记进 stats。
+ */
+function shouldBypassCache(cfg = {}, st = null) {
+  if (cacheDegraded(st)) return 'decode-degrade';
+  // Stratum 的前缀 KV 复用没有 LCP 兜底，裁剪后位置会错位，保持旧的保守行为。
+  if (String(st?.engine || '') === 'stratum') return 'stratum';
+  // 旧行为开关：打开后压缩/精简一律关缓存。
+  if (cfg.gateway?.cacheBypassOnCompact === true) return 'compaction';
+  return '';
+}
+
+async function requestUpstreamRecovering(cfg, st, payload) {
+  let upstream = await requestUpstream(cfg, st, payload);
+  if (upstream.status !== 500) return upstream;
+  let text = '';
+  try { text = await upstream.clone().text(); } catch { /* ignore */ }
+  if (!isDecodeFailureText(text)) return upstream;
+  try { await upstream.body?.cancel(); } catch { /* ignore */ }
+  // 这次请求已经撞上坏 KV：打开降级窗口，后续请求先关缓存，别再每轮重启 server。
+  markCacheDegrade(cfg, st);
+  // Stratum / llama.cpp 的 slot KV 在上下文被裁剪后会残留旧位置，直接复用会
+  // 报 “inconsistent sequence positions”。先擦掉 slot，再关一次 cache_prompt 重试。
+  // 但 Stratum 只提供 GET /slots 状态，不支持 erase/reset（404）。这时只能重启
+  // 本地 server 来清掉整段 KV，否则后面的每一轮都会继续撞同一个位置错误。
+  let retryState = st;
+  const slotReset = await resetUpstreamSlot(st, cfg);
+  if (!slotReset) {
+    try {
+      const fresh = loadConfig();
+      const model = {
+        path: st?.modelPath || '',
+        familyId: st?.familyId || '',
+        name: st?.modelName || '',
+        modelId: st?.modelId || '',
+        quantId: st?.quantId || '',
+        engineHint: st?.engineHint || '',
+      };
+      if (model.path) {
+        const next = await restartServer(fresh, model, {
+          alias: st.modelId || '',
+          timeoutSec: Number(fresh.runtime?.timeoutSec) || 600,
+        });
+        if (next?.status === 'running' && next.port) {
+          retryState = next;
+          lastHealth = { port: next.port, modelPath: next.modelPath || '', pid: next.pid || 0, modelId: next.modelId || '', at: Date.now(), ok: true };
+        }
+      }
+    } catch { /* 重启失败仍然做一次无 cache 重试，至少不让错误被吞掉 */ }
+  }
+  const retryPayload = { ...payload, cache_prompt: false };
+  return requestUpstream(cfg, retryState, retryPayload);
 }
 
 async function requestUpstream(cfg, st, payload) {
@@ -1503,11 +1723,23 @@ async function requestUpstream(cfg, st, payload) {
     // fetch 只等到响应头；超时生命周期必须跟到 body 读完。消费方在 finally 里调用。
     res.dshCleanup = cleanup;
     res.dshTimeoutMs = timeoutMs;
+    // 首 token 预算不能只看固定 60 秒：长上下文 prefill 和刚切模型的冷启动
+    // 都可能超过 60 秒。按 prompt 估算 + 切换后 5 分钟内的冷启动窗口放宽，
+    // 上限 10 分钟；真正卡死的请求仍会被 runtime timeoutSec 兜底。
+    const coldStart = (lastSwitchAt > 0 && Date.now() - lastSwitchAt < 5 * 60 * 1000)
+      || (Number(serverStatus()?.startedAt || 0) > 0 && Date.now() - Number(serverStatus().startedAt) < 5 * 60 * 1000);
+    const firstTokenSec = firstTokenBudgetSec(cfg, payload, coldStart);
+    res.dshFirstTokenTimeoutMs = firstTokenSec * 1000;
     // P0：超时/客户端断开时不能只关掉自己的响应，必须中止到 llama-server 的上游请求，
     // 否则唯一的 parallel slot 会一直占着，后续请求全部排队。
     res.dshAbort = () => {
       try { ctrl.abort(new Error('DSH_UPSTREAM_ABORT')); } catch { /* ignore */ }
-      try { res.body?.cancel?.(); } catch { /* ignore */ }
+      // ReadableStream.cancel() 在流已被读取时会返回 rejected Promise；必须吞掉，
+      // 否则 Node 会把它当成未处理拒绝并终止整个 Harness host。
+      try {
+        const canceling = res.body?.cancel?.();
+        if (canceling && typeof canceling.catch === 'function') canceling.catch(() => {});
+      } catch { /* ignore */ }
     };
     return res;
   } catch (e) {
@@ -1552,6 +1784,21 @@ function usageRecord(usage, content) {
   const completionTokens = Number(usage?.completion_tokens) || approxTokens(content);
   const cachedTokens = Number(usage?.prompt_tokens_details?.cached_tokens || usage?.cached_tokens) || 0;
   return { promptTokens, completionTokens, cachedTokens };
+}
+
+// W2-D4：llama-server 的 /metrics 才有 spec_decode_* 计数器；/v1 的 timings
+// 在 build 12606 不返回 draft 字段。每次请求前后各取一次，用差值算本次接受率。
+async function readSpecCounters(port, apiKey) {
+  if (!port) return null;
+  try {
+    const headers = { 'cache-control': 'no-cache' };
+    if (apiKey) headers.authorization = 'Bearer ' + apiKey;
+    const res = await fetch(`http://127.0.0.1:${port}/metrics`, { headers });
+    if (!res.ok) return null;
+    return parseSpecMetrics(await res.text());
+  } catch {
+    return null;
+  }
 }
 
 async function observeUpstream(upstream) {
@@ -1610,7 +1857,9 @@ async function pipeUpstream(upstream, res, meta = {}) {
   // SSE 已经发出 200 后，直接 destroy 会让 Harness 一直停在“深度索求中”。
   // 在硬超时前 5 秒主动发一条终止 chunk + [DONE]，让它把这一轮收尾。
   let streamTimedOut = false;
+  let firstTokenTimedOut = false;
   let deadlineTimer = null;
+  let firstTokenTimer = null;
   const timeoutMs = Number(upstream.dshTimeoutMs) || 0;
   if (isSse && timeoutMs > 0) {
     deadlineTimer = setTimeout(() => {
@@ -1641,18 +1890,20 @@ async function pipeUpstream(upstream, res, meta = {}) {
 
   // SSE 旁路：逐行解析 data:，同时完成“首个内容 token 打点 + usage/字符统计”。
   // 不再 clone 后 await text()，长回复不会再复制整条响应进内存。
-  const tapState = { buffer: '', firstToken: false, contentChars: 0, usage: null };
+  const tapState = { buffer: '', firstToken: false, contentChars: 0, usage: null, timings: null };
   const consumeLine = (line) => {
     if (!line.startsWith('data:')) return;
     const raw = line.slice(5).trim();
     if (!raw) return;
     if (raw === '[DONE]') {
+      if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
       if (meta.writeMonitor) finishWriteStatus();
       return;
     }
     try {
       const data = JSON.parse(raw);
       if (data.usage) tapState.usage = data.usage;
+      if (data.timings) tapState.timings = data.timings;
       const delta = data.choices?.[0]?.delta || {};
       const content = String(delta.content || '');
       const reasoning = String(delta.reasoning_content || '');
@@ -1663,8 +1914,11 @@ async function pipeUpstream(upstream, res, meta = {}) {
         for (const tc of calls) feedWriteToolCall(tc);
         if (data.choices?.[0]?.finish_reason) finishWriteStatus();
       }
-      if ((content || reasoning) && meta.metricId && !tapState.firstToken) {
+      // BUG-03：模型先吐工具调用、不吐正文时也要算首 token，否则纯 tool_calls
+      // 流会在 firstTokenTimer 到点时被误杀（Harness 的 read/glob/grep 循环常见）。
+      if (hasFirstTokenSignal(delta) && meta.metricId && !tapState.firstToken) {
         tapState.firstToken = true;
+        if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
         metrics.markFirstToken(meta.metricId);
       }
     } catch {
@@ -1686,6 +1940,33 @@ async function pipeUpstream(upstream, res, meta = {}) {
     },
   });
 
+  const firstTokenMs = Number(upstream.dshFirstTokenTimeoutMs) || 0;
+  if (isSse && firstTokenMs > 0) {
+    firstTokenTimer = setTimeout(() => {
+      if (tapState.firstToken || res.destroyed || res.writableEnded) return;
+      firstTokenTimedOut = true;
+      failWriteStatus('timeout');
+      try { upstream.dshAbort?.(); } catch { /* ignore */ }
+      try {
+        const chunk = {
+          id: 'chatcmpl-local-first-token-timeout',
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'local-llm',
+          choices: [{
+            index: 0,
+            delta: { content: '\n\n[本地模型 ' + Math.round(firstTokenMs / 1000) + ' 秒没有产出首字，已中止本轮。请重试，或缩短上下文/换更小模型。]' },
+            finish_reason: 'stop',
+          }],
+        };
+        res.write('data: ' + JSON.stringify(chunk) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } catch { /* ignore */ }
+    }, firstTokenMs);
+    if (typeof firstTokenTimer.unref === 'function') firstTokenTimer.unref();
+  }
+
   try {
     if (upstream.body && isSse) {
       await pipeline(Readable.fromWeb(upstream.body), tap, res);
@@ -1697,6 +1978,16 @@ async function pipeUpstream(upstream, res, meta = {}) {
     if (meta.writeMonitor) finishWriteStatus();
     if (meta.metricId) {
       const recorded = usageRecord(tapState.usage, '');
+      // 优先用 /metrics 的进程级差值；没有 --metrics 时退回 timings 里的 draft 字段。
+      let spec = specFromTimings(tapState.timings);
+      if (meta.port && meta.specBefore) {
+        const after = await readSpecCounters(meta.port, meta.apiKey);
+        spec = specWindow(meta.specBefore, after) || spec;
+      }
+      if (spec) {
+        spec = { ...spec, at: new Date().toISOString(), source: 'llamacpp-metrics' };
+        if (lastRequest && lastRequest.metricId === meta.metricId) lastRequest.spec = spec;
+      }
       metrics.finishRequest(meta.metricId, streamTimedOut
         ? { status: 'error', errorCode: 'ENGINE_TIMEOUT' }
         : {
@@ -1704,9 +1995,14 @@ async function pipeUpstream(upstream, res, meta = {}) {
           promptTokens: recorded.promptTokens,
           completionTokens: recorded.completionTokens || Math.ceil(tapState.contentChars / 2.6),
           cachedTokens: recorded.cachedTokens,
+          spec,
         });
     }
   } catch (e) {
+    if (firstTokenTimedOut) {
+      if (meta.metricId) metrics.finishRequest(meta.metricId, { status: 'error', errorCode: 'ENGINE_TIMEOUT' });
+      return;
+    }
     if (streamTimedOut) {
       if (meta.metricId) metrics.finishRequest(meta.metricId, { status: 'error', errorCode: 'ENGINE_TIMEOUT' });
       return;
@@ -1723,6 +2019,7 @@ async function pipeUpstream(upstream, res, meta = {}) {
     throw e;
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer);
+    if (firstTokenTimer) clearTimeout(firstTokenTimer);
     // P1：提前 return / 客户端断开 / 上游报错时也要把“正在编写”收尾，否则卡片会永久挂住。
     if (meta.writeMonitor) failWriteStatus(streamTimedOut ? 'timeout' : 'error');
     res.off?.('close', onResClose);
@@ -2092,7 +2389,7 @@ async function extractMediaInputs(messages) {
   let dir = '';
   try { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-media-input-')); } catch { return { paths: [], dir: '' }; }
   const paths = [];
-  for (const part of parts.slice(0, 2)) {
+  for (const part of parts.slice(0, 16)) {
     const file = await materializeImagePart(part, dir);
     if (file) paths.push(file);
   }
@@ -2133,40 +2430,51 @@ function mediaContent(media, result, origin) {
   const secs = Math.max(1, Math.round((Number(result.elapsedMs) || 0) / 1000));
   const time = secs >= 60 ? Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒' : secs + ' 秒';
   const size = result.width + '×' + result.height;
+  const api = result.backend === 'api';
   const modeNote = result.inputImage ? (media.mode === 'video' ? ' · 以图生视频' : ' · 以图生图') : '';
+  const refNote = result.referenceCount ? ' · ' + result.referenceCount + ' 张参考图' : '';
+  const recipeNote = result.recipeTitle ? ' · 玩法「' + result.recipeTitle + '」' : '';
   if (media.mode === 'video') {
-    const how = result.familyId
-      ? '生成模型：' + (result.modelName || result.familyId) + '（本地推理）。'
-      : '生成方式：本地 SD-Turbo 静帧 + ffmpeg 运镜合成。';
-    return '本地视频已生成（' + size + ' · ' + (result.frames || 24) + ' 帧 · ' + (result.fps || 8) + ' fps · 用时 ' + time + modeNote + '）。\n\n' +
+    const how = api
+      ? '生成模型：' + (result.modelName || media.name || '云端视频模型') + '（云端 API）。'
+      : (result.familyId
+        ? '生成模型：' + (result.modelName || result.familyId) + '（本地推理）。'
+        : '生成方式：本地 SD-Turbo 静帧 + ffmpeg 运镜合成。');
+    return (api ? '云端视频已生成' : '本地视频已生成') + '（' + size + ' · ' + (result.seconds ? result.seconds + ' 秒' : ((result.frames || 24) + ' 帧 · ' + (result.fps || 8) + ' fps')) + ' · 用时 ' + time + modeNote + refNote + recipeNote + '）。\n\n' +
       '<video controls preload="metadata" src="' + url + '"></video>\n\n' +
       '[打开或下载视频](' + url + ')\n\n' + how;
   }
-  return '本地图片已生成（' + size + ' · ' + (result.steps || 4) + ' 步 · 用时 ' + time + modeNote + '）。\n\n' +
-    '![本地生成图片](' + url + ')\n\n' +
+  return (api ? '云端图片已生成' : '本地图片已生成') + '（' + size + ' · 用时 ' + time + modeNote + refNote + recipeNote + '）。\n\n' +
+    '![' + (api ? '云端生成图片' : '本地生成图片') + '](' + url + ')\n\n' +
     '[打开或下载图片](' + url + ')\n\n' +
-    '生成模型：' + (result.modelName || media.name || '本地图片模型') + '（本地推理）。';
+    '生成模型：' + (result.modelName || media.name || (api ? '云端图片模型' : '本地图片模型')) + (api ? '（云端 API）。' : '（本地推理）。');
 }
 
 async function mediaCompletion(req, res, cfg, body, media) {
   const inputs = await extractMediaInputs(body.messages || []);
   const rawPrompt = promptFromMessages(body.messages || []);
+  const api = media.backend === 'api';
   const fallbackPrompt = inputs.paths.length
     ? (media.mode === 'video' ? 'natural motion, high quality' : 'high quality, detailed, natural colors')
     : '';
-  const prompt = media.mode === 'image' ? colorizeImagePrompt(rawPrompt || fallbackPrompt) : (rawPrompt || fallbackPrompt);
+  const prompt = media.mode === 'image' && !api ? colorizeImagePrompt(rawPrompt || fallbackPrompt) : (rawPrompt || fallbackPrompt);
   const stream = Boolean(body.stream);
   const id = 'chatcmpl-media-' + Date.now().toString(36);
   const created = Math.floor(Date.now() / 1000);
   const origin = 'http://' + (req.headers.host || '127.0.0.1:18081');
   const initImages = inputs.paths;
-  const outW = Math.max(256, Math.min(768, Number(body.width) || 512));
-  const outH = Math.max(256, Math.min(768, Number(body.height) || 512));
+  const defaultSize = String(media.defaultSize || (media.mode === 'video' ? '1280x720' : '1024x1024'));
+  const defaultW = Number(defaultSize.split('x')[0]) || 1024;
+  const defaultH = Number(defaultSize.split('x')[1]) || 1024;
+  const outW = api ? Math.max(64, Number(body.width) || defaultW) : Math.max(256, Math.min(768, Number(body.width) || 512));
+  const outH = api ? Math.max(64, Number(body.height) || defaultH) : Math.max(256, Math.min(768, Number(body.height) || 512));
   // 2 步只适合 <=384 的小图；512 图生图仍要 4 步，否则 SD-Turbo 会把结构画成绒毛/噪点。
-  const turboInitFast = media.mode === 'image' && media.familyId === 'sd-turbo-5.2g' && initImages.length > 0 && Math.max(outW, outH) <= 384;
+  const turboInitFast = !api && media.mode === 'image' && media.familyId === 'sd-turbo-5.2g' && initImages.length > 0 && Math.max(outW, outH) <= 384;
   const gen = {
     width: outW,
     height: outH,
+    size: body.size || (api ? defaultSize : ''),
+    seconds: Math.max(1, Math.min(30, Number(body.seconds) || Number(media.defaultSeconds) || 5)),
     // 图生图的 input 已经提供了结构；小图用 2 步能省近一半时间，仍保留猫/人物轮廓。
     // 文生图和 512 图生图仍用 4 步。用户显式传 steps 时不覆盖。
     steps: Math.max(1, Math.min(60, Number(body.steps) || (turboInitFast ? 2 : Number(media.defaultSteps) || 4))),
@@ -2174,6 +2482,9 @@ async function mediaCompletion(req, res, cfg, body, media) {
     initImage: initImages[0] || '',
     initImages,
   };
+  const genBody = media.mode === 'video'
+    ? { mode: 'video', prompt, familyId: media.familyId, backend: media.backend, size: gen.size, width: gen.width, height: gen.height, seconds: gen.seconds, frames: Math.max(8, Math.min(240, Number(body.frames) || Number(media.defaultFrames) || 24)), steps: gen.steps, fps: Math.max(4, Math.min(30, Number(body.fps) || Number(media.defaultFps) || 8)), initImages: gen.initImages, initImage: gen.initImage }
+    : { mode: 'image', prompt, familyId: media.familyId, backend: media.backend, size: gen.size, width: gen.width, height: gen.height, steps: gen.steps, strength: gen.strength, initImages: gen.initImages, initImage: gen.initImage };
   if (!prompt) {
     cleanupMediaInputs(inputs);
     const text = '请先在输入框写一句画面描述，再发送。';
@@ -2196,12 +2507,10 @@ async function mediaCompletion(req, res, cfg, body, media) {
     }, 8000);
     let text = '';
     try {
-      const result = await generateMedia(cfg, media.mode === 'video'
-        ? { mode: 'video', prompt, familyId: media.familyId, width: gen.width, height: gen.height, frames: Math.max(8, Math.min(96, Number(body.frames) || Number(media.defaultFrames) || 24)), steps: gen.steps, fps: Math.max(4, Math.min(24, Number(body.fps) || Number(media.defaultFps) || 8)), initImages: gen.initImages, initImage: gen.initImage }
-        : { mode: 'image', prompt, familyId: media.familyId, width: gen.width, height: gen.height, steps: gen.steps, strength: gen.strength, initImages: gen.initImages, initImage: gen.initImage });
+      const result = await generateMedia(cfg, genBody);
       text = mediaContent(media, result, origin);
     } catch (e) {
-      text = '本地生成失败：' + (e && e.message ? e.message : String(e));
+      text = (api ? '云端' : '本地') + '生成失败：' + (e && e.message ? e.message : String(e));
     } finally {
       clearInterval(keepAlive);
       cleanupMediaInputs(inputs);
@@ -2223,12 +2532,10 @@ async function mediaCompletion(req, res, cfg, body, media) {
   });
   try { res.write(' '); } catch { /* ignore */ }
   try {
-    const result = await generateMedia(cfg, media.mode === 'video'
-      ? { mode: 'video', prompt, familyId: media.familyId, width: gen.width, height: gen.height, frames: Math.max(8, Math.min(96, Number(body.frames) || Number(media.defaultFrames) || 24)), steps: gen.steps, fps: Math.max(4, Math.min(24, Number(body.fps) || Number(media.defaultFps) || 8)), initImages: gen.initImages, initImage: gen.initImage }
-      : { mode: 'image', prompt, familyId: media.familyId, width: gen.width, height: gen.height, steps: gen.steps, strength: gen.strength, initImages: gen.initImages, initImage: gen.initImage });
+    const result = await generateMedia(cfg, genBody);
     text = mediaContent(media, result, origin);
   } catch (e) {
-    text = '本地生成失败：' + (e && e.message ? e.message : String(e));
+    text = (api ? '云端' : '本地') + '生成失败：' + (e && e.message ? e.message : String(e));
   } finally {
     clearInterval(keepAlive);
     cleanupMediaInputs(inputs);
@@ -2255,6 +2562,15 @@ async function webpageCompletion(req, res, cfg, body, st, hit, prompt, metricId 
   let pageOk = false;
   let pageErrorCode = '';
   let keepAlive = null;
+  let inflightUpstream = null;
+  // 网页生成是“先拿完整 JSON 再返回”，不走 pipeUpstream；客户端超时/关闭时
+  // 必须自己中止上游，否则 2B 模型会在后台把 1200 token 继续跑完，slot 一直被占。
+  const onPageClose = () => {
+    if (!res.writableEnded) {
+      try { inflightUpstream?.dshAbort?.(); } catch { /* ignore */ }
+    }
+  };
+  res.once('close', onPageClose);
 
   if (stream) {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -2276,25 +2592,28 @@ async function webpageCompletion(req, res, cfg, body, st, hit, prompt, metricId 
       temperature: 0.28,
       repeat_penalty: 1.06,
       stream: false,
-      cache_prompt: true,
+      cache_prompt: false,
       reasoning_effort: 'none',
       chat_template_kwargs: { enable_thinking: false },
       stop: ['</html>'],
     });
     const callModel = async (system, maxTokens) => {
-      let upstream = await requestUpstream(cfg, st, makePayload(system, maxTokens));
+      let upstream = await requestUpstreamRecovering(cfg, st, makePayload(system, maxTokens));
+      inflightUpstream = upstream;
       if (upstream.status === 400) {
         try { await upstream.body?.cancel(); } catch { /* ignore */ }
         const payload = makePayload(system, maxTokens);
         delete payload.reasoning_effort;
         delete payload.chat_template_kwargs;
         upstream = await requestUpstream(cfg, st, payload);
+        inflightUpstream = upstream;
       }
       if (!upstream.ok) {
         const errText = await upstream.text().catch(() => '');
         throw new Error('本地模型返回 ' + upstream.status + (errText ? '：' + errText.slice(0, 160) : ''));
       }
       const data = await upstream.json();
+      inflightUpstream = null;
       return {
         raw: data?.choices?.[0]?.message?.content || '',
         finish: data?.choices?.[0]?.finish_reason || '',
@@ -2306,26 +2625,29 @@ async function webpageCompletion(req, res, cfg, body, st, hit, prompt, metricId 
     // 先让模型只写 body 片段：0.8B 写整页 CSS 很容易 2500+ token、接近 90 秒，
     // 用户会以为“模型无响应”。body-only 通常 800–1200 token，外壳由插件补，
     // 页面内容仍然全部由模型编写。只有 body-only 完全不可用时才尝试整页。
-    let result = await callModel(PAGE_CODE_BODY_SYSTEM, 1200);
+    let result = await callModel(PAGE_CODE_BODY_SYSTEM, 700);
     let parsed = extractModelHtml(result.raw);
     if (parsed && isPlaceholderCode(parsed.code)) parsed = null;
     if (process.env.DSH_DEBUG_PAGE) console.log('[page-body-raw]', result.raw.slice(0, 2000));
     if (!parsed) {
-      const full = await callModel(PAGE_CODE_SYSTEM, 1600);
-      if (full.raw) {
+      // 不能用另一套 system prompt 再要整页：Stratum 单槽在换短 prompt 时会因为
+      // 上一轮 KV 仍停在更长位置而报 inconsistent sequence positions / decode 失败。
+      // 这里保持同一套 body prompt，只放大输出上限，前缀完全一致才能安全复用。
+      const retry = await callModel(PAGE_CODE_BODY_SYSTEM, 900);
+      if (retry.raw) {
         result = {
-          raw: full.raw,
-          finish: full.finish,
-          promptTokens: result.promptTokens + full.promptTokens,
-          completionTokens: result.completionTokens + full.completionTokens,
+          raw: retry.raw,
+          finish: retry.finish,
+          promptTokens: result.promptTokens + retry.promptTokens,
+          completionTokens: result.completionTokens + retry.completionTokens,
         };
-        parsed = extractModelHtml(full.raw);
+        parsed = extractModelHtml(retry.raw);
         if (parsed && isPlaceholderCode(parsed.code)) parsed = null;
-        if (process.env.DSH_DEBUG_PAGE) console.log('[page-raw]', full.raw.slice(0, 2000));
+        if (process.env.DSH_DEBUG_PAGE) console.log('[page-body-retry]', retry.raw.slice(0, 2000));
       }
     }
     if (!parsed && result.finish === 'length') {
-      const retry = await callModel(PAGE_CODE_BODY_SYSTEM, 1000);
+      const retry = await callModel(PAGE_CODE_BODY_SYSTEM, 600);
       if (retry.raw) {
         result = {
           raw: retry.raw,
@@ -2362,6 +2684,10 @@ async function webpageCompletion(req, res, cfg, body, st, hit, prompt, metricId 
     text = '本地网页生成失败：' + (e && e.message ? e.message : String(e));
     pageErrorCode = classifyUpstream(e).error.code;
   } finally {
+    res.off('close', onPageClose);
+    if (!res.writableEnded) {
+      try { inflightUpstream?.dshAbort?.(); } catch { /* ignore */ }
+    }
     if (keepAlive) clearInterval(keepAlive);
     if (metricId) {
       metrics.finishRequest(metricId, {
@@ -2420,11 +2746,11 @@ async function codeCompletion(req, res, cfg, body, st, hit, prompt, metricId = n
       temperature: 0.18,
       repeat_penalty: 1.05,
       stream: false,
-      cache_prompt: true,
+      cache_prompt: false,
       reasoning_effort: 'none',
       chat_template_kwargs: { enable_thinking: false },
     });
-    let upstream = await requestUpstream(cfg, st, makePayload(2400));
+    let upstream = await requestUpstreamRecovering(cfg, st, makePayload(2400));
     if (upstream.status === 400) {
       try { await upstream.body?.cancel(); } catch { /* ignore */ }
       const p = makePayload(2400);
@@ -2541,10 +2867,12 @@ async function proxyChat(req, res, cfg) {
     return json(res, 404, { error: localError('MODEL_NOT_FOUND', message).error });
   }
   let payload = null;
+  let specBefore = null;
   let activeSt = null;
   const baseCapabilities = hit.capabilities || capabilitiesFor({}, {}, hit);
   let capabilities = baseCapabilities;
   const metricId = metrics.startRequest({
+    reqId: req.reqId || '',
     model: hit.modelId,
     route: capabilities.tier || 'direct',
     stream: Boolean(body.stream),
@@ -2552,12 +2880,23 @@ async function proxyChat(req, res, cfg) {
     tools: Array.isArray(body.tools) ? body.tools.length : 0,
   });
   try {
+    // BUG-07：敏感词/未成年人模式在模型启动前拦截，命中就不占内存、不跑 prefill。
+    const guard = sensitiveGuard(cfg, body.messages);
+    if (guard.blocked) {
+      metrics.finishRequest(metricId, { status: 'error', errorCode: 'SENSITIVE_BLOCKED' });
+      audit('privacy.sensitive_block', { count: guard.count, model: hit.modelId || '' });
+      return json(res, 400, {
+        error: { message: guard.reason, type: 'invalid_request_error', code: 'sensitive_blocked' },
+      });
+    }
     const st = await ensureModel(cfg, hit);
     if (!st || st.status !== 'running' || !st.port) {
       metrics.finishRequest(metricId, { status: 'error', errorCode: 'ENGINE_UNAVAILABLE' });
       return json(res, 503, { error: localError('ENGINE_UNAVAILABLE', '本地模型启动失败：' + (st?.error || '未知错误')).error });
     }
     activeSt = st;
+    // W2-D4：先记下投机计数器起点，结束后再取一次；普通对话差值应为 0。
+    specBefore = await readSpecCounters(st.port, cfg.apiKey || 'llm-local');
     // GGUF 声明的能力不等于当前 llama-server 的能力：以 /props 的
     // supports_tools 和真实 n_ctx 覆盖，否则 R1 会继续被原生工具支路接住。
     capabilities = effectiveCapabilities(baseCapabilities, st);
@@ -2603,15 +2942,25 @@ async function proxyChat(req, res, cfg) {
     // maxTokens 是本次真正给 llama-server 的输出上限；两者都直接抄，不再重算。
     lastRequest = {
       at: prepared.stats.at,
+      reqId: req.reqId || '',
+      metricId,
       modelId: hit.modelId,
       modelName: st.modelName || hit.modelId,
       estimatedTokens: Number(prepared.stats.estimatedTokens) || 0,
       maxTokens: Number(prepared.stats.maxTokens) || 0,
       ctx: Number(prepared.stats.ctx) || Number(st.ctx) || 0,
       tokenSource: prepared.stats.tokenSource || 'estimate',
+      sections: prepared.stats.sections || null,
       toolBridgeTools: Number(prepared.stats.toolBridgeTools) || 0,
       toolBridgeTotal: Number(prepared.stats.toolBridgeTotal) || 0,
       toolBridgeDropped: Number(prepared.stats.toolBridgeDropped) || 0,
+      // W2-D4：只做建议，不自动改配置；面板据此提示“可试用 ngram-mod”。
+      specAdvice: ngramAdvice({
+        paramsB: Number(st.paramsB) || hit,
+        messages: body.messages || [],
+        specType: st.specType || cfg.runtime.specType || 'auto',
+        config: cfg.runtime,
+      }),
     };
     payload = prepared.payload;
     if (body.stream) resetWriteStatus({
@@ -2647,7 +2996,7 @@ async function proxyChat(req, res, cfg) {
     }
     // 有些模型模板不接受 reasoning_effort，但支持 chat_template_kwargs.enable_thinking。
     // 先只去掉 reasoning_effort 重试，保住“思考”；仍 400 再退到完全不带思考参数。
-    let upstream = await requestUpstream(cfg, st, payload);
+    let upstream = await requestUpstreamRecovering(cfg, st, payload);
     if (upstream.status === 400 && 'reasoning_effort' in payload) {
       try { await upstream.body?.cancel(); } catch { /* ignore */ }
       const copy = { ...payload };
@@ -2713,6 +3062,9 @@ async function proxyChat(req, res, cfg) {
       maxTokens: payload && payload.max_tokens,
       writeMonitor: true,
       payload,
+      port: st.port,
+      apiKey: cfg.apiKey || 'llm-local',
+      specBefore,
     });
   } catch (e) {
     // 停止服务/切模型后的第一个请求偶尔会碰到还在退出的旧端口：先同实例退避重试，再考虑重启。
@@ -2727,6 +3079,9 @@ async function proxyChat(req, res, cfg) {
               model: hit.modelId,
               maxTokens: payload && payload.max_tokens,
               writeMonitor: true,
+              port: activeSt.port,
+              apiKey: cfg.apiKey || 'llm-local',
+              specBefore,
             });
             return;
           }
@@ -2740,17 +3095,28 @@ async function proxyChat(req, res, cfg) {
           model: hit.modelId,
           maxTokens: payload && payload.max_tokens,
           writeMonitor: true,
+          port: st2.port,
+          apiKey: cfg.apiKey || 'llm-local',
+          specBefore,
         });
         return;
       } catch (retryError) {
-        const classified = classifyUpstream(retryError);
+        const classified = classifyUpstream(retryError, {
+          stage: 'generation',
+          haveGB: activeSt?.memory?.gb || activeSt?.tierPlan?.vramGB,
+          vramGB: activeSt?.tierPlan?.vramGB,
+        });
         metrics.finishRequest(metricId, { status: 'error', errorCode: classified.error.code });
         if (!res.headersSent) json(res, classified.http, { error: classified.error });
         else { try { res.destroy(); } catch { /* ignore */ } }
         return;
       }
     }
-    const classified = classifyUpstream(e);
+    const classified = classifyUpstream(e, {
+      stage: 'generation',
+      haveGB: activeSt?.memory?.gb || activeSt?.tierPlan?.vramGB,
+      vramGB: activeSt?.tierPlan?.vramGB,
+    });
     metrics.finishRequest(metricId, { status: 'error', errorCode: classified.error.code });
     if (!res.headersSent) json(res, classified.http, { error: classified.error });
     // 流已开始后超时/中断：必须主动断开，不能让 Harness 一直等一个永远不结束的响应。
@@ -2760,6 +3126,9 @@ async function proxyChat(req, res, cfg) {
 
 async function handle(req, res) {
   const cfg = loadConfig();
+  const reqId = requestIdFrom(req);
+  req.reqId = reqId;
+  res.setHeader('X-Request-Id', reqId);
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
   if (req.method === 'OPTIONS') {
@@ -2958,8 +3327,10 @@ export async function restartGateway(cfg) {
 
 export function gatewayStatus() {
   const cfg = loadConfig();
+  const st = serverStatus();
   const actual = gateway && gateway.listening ? gateway.address()?.port : null;
   const port = actual || Number(cfg.gateway?.actualPort) || 0;
+  const concurrent = effectiveMaxConcurrent(cfg.gateway || {}, Number(st.parallel) || 0);
   return {
     running: Boolean(gateway && gateway.listening),
     port: actual || null,
@@ -2968,13 +3339,19 @@ export function gatewayStatus() {
     error: gatewayError,
     requests: requestCount,
     models: actual ? modelRecords(cfg).length + mediaModelRecords(cfg).length : 0,
-    maxConcurrent: maxConcurrent(cfg),
+    maxConcurrent: concurrent.value,
+    maxConcurrentSource: concurrent.source,
+    maxConcurrentReason: concurrent.reason,
+    serverSlots: Number(st.totalSlots || st.parallel) || null,
     queue: gatewayQueueInfo(),
     metrics: metrics.metricsSnapshot(),
     // D4：最近一次请求的 system/history/tool 三段占用，供面板画占用条。
     lastCompaction,
     // D5：最近一次请求的输入 token / 输出预算 / 实际上下文，供「上下文预算」区使用。
     lastRequest,
+    // W2-D1：当前 fit 方案来自 auto / 手工 --fit / 显式 ngl-ctx，面板与 stats 共用。
+    fit: st.fit || null,
+    fitSource: st.fit?.source || '',
   };
 }
 
@@ -2983,3 +3360,15 @@ export function gatewayBaseURL() {
   const s = gatewayStatus();
   return s.baseURL;
 }
+
+export const __testGateway = {
+  isDecodeFailureText,
+  resetUpstreamSlot,
+  firstTokenBudgetSec,
+  hasFirstTokenSignal,
+  sensitiveGuard,
+  shouldBypassCache,
+  markCacheDegrade,
+  cacheDegraded,
+  clearCacheDegrade: () => { cacheDegrade = { until: 0, key: '' }; },
+};

@@ -1,0 +1,99 @@
+{
+  "label": "long-session",
+  "baseUrl": "http://127.0.0.1:18084",
+  "model": "local-spark-checkpoints",
+  "rounds": 10,
+  "warmupMs": 1649,
+  "records": [
+    {
+      "round": 1,
+      "ttftMs": 1882,
+      "totalMs": 2375,
+      "promptTokens": 200,
+      "completionTokens": 8,
+      "text": "We need answer only the number for this"
+    },
+    {
+      "round": 2,
+      "ttftMs": 2156,
+      "totalMs": 2583,
+      "promptTokens": 331,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 3,
+      "ttftMs": 2298,
+      "totalMs": 2731,
+      "promptTokens": 462,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 4,
+      "ttftMs": 2373,
+      "totalMs": 2875,
+      "promptTokens": 593,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 5,
+      "ttftMs": 2264,
+      "totalMs": 2772,
+      "promptTokens": 724,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 6,
+      "ttftMs": 2427,
+      "totalMs": 2876,
+      "promptTokens": 855,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 7,
+      "ttftMs": 2341,
+      "totalMs": 2795,
+      "promptTokens": 986,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 8,
+      "ttftMs": 2385,
+      "totalMs": 2840,
+      "promptTokens": 1117,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 9,
+      "ttftMs": 2401,
+      "totalMs": 2859,
+      "promptTokens": 1248,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    },
+    {
+      "round": 10,
+      "ttftMs": 2618,
+      "totalMs": 3091,
+      "promptTokens": 1380,
+      "completionTokens": 8,
+      "text": "用户要求只回答本轮编号数字"
+    }
+  ],
+  "baselineRound": 2,
+  "baselineTtftMs": 2156,
+  "lastRound": 10,
+  "lastTtftMs": 2618,
+  "lastOverBaselinePct": 121.4,
+  "assertion": {
+    "rule": "last <= 150% of round 2 TTFT",
+    "pass": true
+  },
+  "measuredAt": "2026-12-09T01:22:16.872Z"
+}

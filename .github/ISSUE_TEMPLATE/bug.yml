@@ -1,0 +1,59 @@
+name: Bug 报告
+description: 本地模型插件无法启动、下载、对话或生成时使用
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先附上诊断包：设置 → 高级工具箱 → 诊断 → 导出诊断包。诊断包已脱敏，不含 API Key 与对话正文。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你期望的结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 …
+        2. 点击 …
+        3. 看到 …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本
+      placeholder: 1.0.5
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 系统与硬件
+      placeholder: Windows 11 23H2 / 16GB 内存 / MX250 2GB / Node 22
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      options:
+        - 启动或加载模型
+        - 模型下载/导入
+        - 对话或上下文
+        - 图片/视频生成
+        - 本地 API 服务
+        - 隐私与数据
+        - 界面与无障碍
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断包或日志
+      description: 可直接拖入 zip；请勿粘贴 API Key 或隐私内容

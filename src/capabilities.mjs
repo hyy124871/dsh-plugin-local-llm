@@ -141,7 +141,7 @@ export function effectiveCapabilities(capabilities = {}, probe = {}) {
   const liveCaps = live.capabilities && typeof live.capabilities === 'object' ? live.capabilities : {};
   // runtime 传进来的是扁平探测结果；service/gateway 传进来的是带 probe 的 server 状态。
   const source = live.probe && typeof live.probe === 'object' ? live.probe : live;
-  const probeOk = source.ok === true || source.source === 'probe' || source.source === 'diskinfer' || liveCaps.source === 'probe' || liveCaps.source === 'diskinfer';
+  const probeOk = source.ok === true || source.source === 'probe' || source.source === 'diskinfer' || source.source === 'stratum' || liveCaps.source === 'probe' || liveCaps.source === 'diskinfer' || liveCaps.source === 'stratum';
   const probeFailed = source.ok === false || source.source === 'heuristic' || liveCaps.source === 'heuristic';
   const staticSource = caps.staticSource || caps.source || 'gguf';
   const engine = String(source.engine || liveCaps.engine || '');
@@ -149,7 +149,7 @@ export function effectiveCapabilities(capabilities = {}, probe = {}) {
 
   if (probeOk) {
     caps.staticSource = staticSource;
-    caps.source = engine === 'diskinfer' ? 'diskinfer' : 'probe';
+    caps.source = engine === 'diskinfer' ? 'diskinfer' : engine === 'stratum' ? 'stratum' : 'probe';
     caps.capabilitySource = caps.source;
   } else if (probeFailed) {
     caps.staticSource = staticSource;

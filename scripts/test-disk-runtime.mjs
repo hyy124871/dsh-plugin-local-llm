@@ -26,10 +26,17 @@ function ok(cond, label) {
 }
 
 const cfg = loadConfig();
+// 默认包（--stratum-only）不带 diskinfer 运行时：明确 SKIP，不伪造通过。
+const disk = detectDiskinfer(cfg, true);
+if (!disk.installed || !disk.exe) {
+  console.log('DISK RUNTIME SKIP · 当前包未内置 diskinfer 运行时');
+  fs.rmSync(tmp, { recursive: true, force: true });
+  process.exit(0);
+}
 // 故意把全局引擎设成 llamacpp：Qwen4 这类 diskStream 模型应自动选 diskinfer，
 // 不能因为用户上次用 llama.cpp 就把 23GB 模型塞进 mmap。
 cfg.runtime.engine = 'llamacpp';
-cfg.runtime.diskinferPath = detectDiskinfer(cfg, true).exe || '';
+cfg.runtime.diskinferPath = disk.exe;
 cfg.runtime.diskArenaMiB = 128;
 cfg.runtime.diskMoe = false;
 cfg.runtime.diskMaxCtx = 4096;

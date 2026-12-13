@@ -1,0 +1,6 @@
+Stratum 分层 GGUF 推理运行时
+来源：https://github.com/（本地构建目录 C:\sb\src，对应 stratum-gguf 源码）
+版本：1.0.0-dev
+许可：MIT；其依赖 llama.cpp / ggml 亦为 MIT。
+本目录仅包含 stratum-server.exe / stratum-run.exe / stratum-plan.exe / stratum-eval.exe /
+stratum-calibrate.exe 及 MinGW 运行库，便于插件离线启动；模型权重不在此目录。

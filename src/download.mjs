@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { ensureDir, expandHome, patchConfig, DATA_DIR, writeJsonAtomicSync } from './settings.mjs';
+import { ensureDir, expandHome, patchConfig, DATA_DIR, writeJsonAtomicSync, loadConfig } from './settings.mjs';
 import { scanImported, removeImported } from './importer.mjs';
 import { modelContextLength, readModelMeta } from './runtime.mjs';
 import { capabilitiesFor } from './capabilities.mjs';
@@ -17,6 +17,17 @@ const TREE_TTL = 15 * 60 * 1000;
 const treeCache = new Map();
 const jobs = new Map();
 const JOBS_FILE = path.join(DATA_DIR, 'downloads.json');
+
+function downloadLimitBytes(cfg) {
+  const d = cfg.download || {};
+  const mbps = Number(d.maxMBps) || 0;
+  if (mbps <= 0) return 0;
+  if (d.nightUnlimited) {
+    const h = new Date().getHours();
+    if (h >= 22 || h < 8) return 0;
+  }
+  return Math.max(64 * 1024, mbps * 1048576);
+}
 
 export const SOURCES = [
   { id: 'auto', label: '自动（推荐）', hint: '按 hf-mirror → AIFastHub → 魔搭 → HF 官方顺序自动回退' },
@@ -186,6 +197,10 @@ function publicJob(j) {
   const doneFiles = j.files.length
     ? (j.doneByFile || []).filter((v, i) => j.files[i] && v >= j.files[i].size).length
     : Number(j.filesDoneCount) || 0;
+  const speed = Number(j.bytesPerSec) || 0;
+  const etaSec = speed > 0 && j.totalBytes > j.doneBytes
+    ? Math.max(1, Math.round((j.totalBytes - j.doneBytes) / speed))
+    : null;
   return {
     id: j.id,
     key: j.key,
@@ -194,10 +209,15 @@ function publicJob(j) {
     name: j.name,
     label: j.label,
     status: j.status,
+    paused: Boolean(j.paused),
+    priority: Number(j.priority) || 0,
     totalBytes: j.totalBytes,
     doneBytes: j.doneBytes,
     percent: j.totalBytes ? Math.min(100, Math.round((j.doneBytes / j.totalBytes) * 1000) / 10) : 0,
-    bytesPerSec: j.bytesPerSec,
+    bytesPerSec: speed,
+    etaSec,
+    speedText: speed ? fmtBytes(speed) + '/s' : '—',
+    etaText: etaSec ? (etaSec >= 60 ? Math.floor(etaSec / 60) + ' 分 ' + (etaSec % 60) + ' 秒' : etaSec + ' 秒') : '—',
     files: totalFiles,
     filesDone: doneFiles,
     currentFile: j.activeFiles && j.activeFiles.length
@@ -206,6 +226,7 @@ function publicJob(j) {
     source: j.source,
     dir: j.dir,
     error: j.error || null,
+    errorCode: j.errorCode || '',
     startedAt: j.startedAt,
     finishedAt: j.finishedAt || null,
   };
@@ -238,8 +259,11 @@ function restoreJobs() {
         files: [],
         doneByFile: [],
         activeFiles: [],
-        status: j.status === 'running' || j.status === 'resolving' ? 'interrupted' : j.status,
-        error: j.status === 'running' || j.status === 'resolving' ? '插件重载，下载已中断；点重试可续传 .part' : j.error || null,
+        paused: j.status === 'paused' || j.paused === true || j.status === 'running' || j.status === 'resolving',
+        status: (j.status === 'running' || j.status === 'resolving') ? 'paused' : j.status,
+        error: (j.status === 'running' || j.status === 'resolving')
+          ? '插件重载，下载已暂停；点继续可续传 .part'
+          : j.error || null,
       });
     }
   } catch {
@@ -278,13 +302,19 @@ export async function startDownload(cfg, family, quant, opts = {}) {
     quantId: quant.id,
     name: family.name,
     label: quant.label,
+    family,
+    quant,
     status: 'resolving',
+    priority: Number(opts.priority) || 0,
     files: [],
     doneByFile: [],
     activeFiles: [],
     totalBytes: 0,
     doneBytes: 0,
     bytesPerSec: 0,
+    speedSamples: [],
+    maxBytesPerSec: downloadLimitBytes(cfg),
+    limitBucket: { at: Date.now(), tokens: 0 },
     currentIndex: 0,
     dir,
     familyRepo: family.repo,
@@ -293,6 +323,7 @@ export async function startDownload(cfg, family, quant, opts = {}) {
     finishedAt: null,
     error: null,
     cancel: false,
+    pause: false,
     controller: new AbortController(),
   };
   jobs.set(key, job);
@@ -330,9 +361,9 @@ export async function startDownload(cfg, family, quant, opts = {}) {
       job.doneByFile = job.files.map(() => 0);
       job.totalBytes = job.files.reduce((s, f) => s + f.size, 0);
       const free = freeGB(dir);
-      const need = job.totalBytes * 1.06;
+      const need = job.totalBytes * 1.3;
       if (free !== null && free * 1073741824 < need && !opts.force) {
-        throw new Error(`磁盘空间不够：这档约 ${fmtBytes(job.totalBytes)}，${dir} 只剩 ${free}GB。可换目录或用 force=true 强下。`);
+        throw new Error(`磁盘空间不够：这档约 ${fmtBytes(job.totalBytes)}，按峰值临时占用需预留 1.3 倍（${fmtBytes(need)}），${dir} 只剩 ${free}GB。可换目录、清理旧模型，或用 force=true 强下。`);
       }
       ensureDir(dir);
       if (opts.dir) {
@@ -345,9 +376,19 @@ export async function startDownload(cfg, family, quant, opts = {}) {
     } catch (e) {
       if (job.cancel) {
         job.status = 'cancelled';
+      } else if (job.pause || e.message === 'paused') {
+        job.status = 'paused';
+        job.paused = true;
+        job.error = '已暂停；点继续会从 .part 续传';
       } else {
         job.status = 'error';
         job.error = e.message;
+        job.errorCode = /磁盘|空间/.test(e.message) ? 'DISK_FULL'
+          : /HTTP 401|403/.test(e.message) ? 'AUTH'
+            : /HTTP 429/.test(e.message) ? 'RATE_LIMIT'
+              : /HTTP 404/.test(e.message) ? 'NOT_FOUND'
+                : /sha256|校验/.test(e.message) ? 'CHECKSUM'
+                  : /超时|timeout|fetch failed/i.test(e.message) ? 'NETWORK' : 'DOWNLOAD_FAILED';
       }
       job.finishedAt = Date.now();
       persistJobs();
@@ -359,8 +400,20 @@ export async function startDownload(cfg, family, quant, opts = {}) {
 
 function setDone(job) {
   job.doneBytes = job.doneByFile.reduce((s, v) => s + v, 0);
-  const elapsed = Math.max(1, Date.now() - job.startedAt);
-  job.bytesPerSec = Math.round((job.doneBytes * 1000) / elapsed);
+  const now = Date.now();
+  job.speedSamples = job.speedSamples || [];
+  job.speedSamples.push({ at: now, bytes: job.doneBytes });
+  const cutoff = now - 10000;
+  while (job.speedSamples.length > 2 && job.speedSamples[0].at < cutoff) job.speedSamples.shift();
+  if (job.speedSamples.length > 1) {
+    const first = job.speedSamples[0];
+    const dt = (now - first.at) / 1000;
+    const db = job.doneBytes - first.bytes;
+    job.bytesPerSec = dt > 0 && db > 0 ? Math.round(db / dt) : 0;
+  } else {
+    const elapsed = Math.max(1, now - job.startedAt);
+    job.bytesPerSec = Math.round((job.doneBytes * 1000) / elapsed);
+  }
 }
 
 function expectedSha(file) {
@@ -423,6 +476,7 @@ async function downloadOne(job, cfg, index, f) {
         continue;
       }
       if (!res.ok && res.status !== 206) {
+        if (res.status === 429) job.rateLimited = (job.rateLimited || 0) + 1;
         lastError = new Error(`HTTP ${res.status}（${candidate.source}）`);
         continue;
       }
@@ -444,6 +498,18 @@ async function downloadOne(job, cfg, index, f) {
         job.doneByFile[index] = written;
         setDone(job);
         if (job.cancel) nodeStream.destroy(new Error('cancelled'));
+        else if (job.pause) nodeStream.destroy(new Error('paused'));
+        else if (job.maxBytesPerSec > 0) {
+          const b = job.limitBucket || (job.limitBucket = { at: Date.now(), tokens: 0 });
+          const now = Date.now();
+          b.tokens = Math.min(job.maxBytesPerSec * 1.5, b.tokens + ((now - b.at) / 1000) * job.maxBytesPerSec);
+          b.at = now;
+          b.tokens -= chunk.length;
+          if (b.tokens < 0) {
+            const wait = Math.min(1500, Math.ceil((-b.tokens / job.maxBytesPerSec) * 1000));
+            try { nodeStream.pause(); setTimeout(() => { try { nodeStream.resume(); } catch { /* closed */ } }, wait); } catch { /* ignore */ }
+          }
+        }
       });
       try {
         await pipeline(nodeStream, out);
@@ -451,6 +517,7 @@ async function downloadOne(job, cfg, index, f) {
         job.activeFiles = job.activeFiles.filter((x) => x !== f.path);
       }
       if (job.cancel) throw new Error('cancelled');
+      if (job.pause) throw new Error('paused');
       const finalSize = fs.statSync(part).size;
       if (f.size > 0 && finalSize !== f.size) {
         lastError = new Error(`文件不完整（${finalSize}/${f.size}，${candidate.source}）`);
@@ -472,6 +539,7 @@ async function downloadOne(job, cfg, index, f) {
       return { source: candidate.source };
     } catch (e) {
       if (job.cancel || e.message === 'cancelled') throw new Error('cancelled');
+      if (job.pause || e.message === 'paused') throw new Error('paused');
       lastError = e;
     }
   }
@@ -479,12 +547,19 @@ async function downloadOne(job, cfg, index, f) {
 }
 
 async function runJob(job, cfg) {
-  const concurrency = Math.max(1, Math.min(Number(cfg.download?.concurrency) || 3, job.files.length));
+  const initial = Math.max(1, Math.min(Number(cfg.download?.concurrency) || 3, job.files.length, 8));
+  let concurrency = initial;
   let next = 0;
   let error = null;
-  const worker = async () => {
+  job.events = job.events || [];
+  const worker = async (workerId) => {
     while (true) {
       if (error || job.cancel) return;
+      if (workerId >= concurrency) {
+        await new Promise((r) => setTimeout(r, 1000));
+        if (next >= job.files.length) return;
+        continue;
+      }
       const i = next++;
       if (i >= job.files.length) return;
       job.currentIndex = i;
@@ -496,8 +571,29 @@ async function runJob(job, cfg) {
       }
     }
   };
-  await Promise.all(Array.from({ length: concurrency }, worker));
+  const workers = Array.from({ length: Math.min(8, job.files.length) }, (_, i) => worker(i));
+  const adjust = setInterval(() => {
+    if (job.cancel || job.pause || job.status !== 'running') return;
+    const speed = Number(job.bytesPerSec) || 0;
+    let nextValue = concurrency;
+    if ((job.rateLimited || 0) > 0) {
+      nextValue = Math.max(1, Math.floor(concurrency / 2));
+      job.rateLimited = 0;
+    } else if (speed > 8 * 1024 * 1024 && concurrency < 8) {
+      nextValue = concurrency + 1;
+    }
+    if (nextValue !== concurrency) {
+      job.events.push({ at: Date.now(), from: concurrency, to: nextValue, speed });
+      concurrency = nextValue;
+    }
+  }, 15000);
+  try {
+    await Promise.all(workers);
+  } finally {
+    clearInterval(adjust);
+  }
   if (job.cancel) throw new Error('cancelled');
+  if (job.pause) throw new Error('paused');
   if (error) throw error;
 
   job.doneBytes = job.totalBytes;
@@ -519,10 +615,64 @@ async function runJob(job, cfg) {
   persistJobs();
 }
 
+export function pauseDownload(familyId, quantId) {
+  const job = jobs.get(modelKey(familyId, quantId));
+  if (!job || ['done', 'cancelled', 'error'].includes(job.status)) return null;
+  job.pause = true;
+  job.paused = true;
+  job.status = 'paused';
+  job.error = '已暂停；点继续会从 .part 续传';
+  try { job.controller.abort(); } catch { /* ignore */ }
+  persistJobs();
+  return publicJob(job);
+}
+
+export function resumeDownload(cfg, familyId, quantId, opts = {}) {
+  const key = modelKey(familyId, quantId);
+  const job = jobs.get(key);
+  if (!job) return null;
+  if (!['paused', 'interrupted', 'error'].includes(job.status)) return publicJob(job);
+  if (!job.files || !job.files.length) {
+    // 插件重载后只恢复元数据，需要重新解析仓库文件；仍沿用原目录/源。
+    if (!job.family || !job.quant) return null;
+    job.pause = false;
+    return startDownload(cfg, job.family, job.quant, { dir: job.dir, source: job.source, priority: job.priority, force: true });
+  }
+  job.pause = false;
+  job.paused = false;
+  job.cancel = false;
+  job.status = 'running';
+  job.error = null;
+  job.finishedAt = null;
+  job.controller = new AbortController();
+  persistJobs();
+  (async () => {
+    try {
+      await runJob(job, cfg);
+    } catch (e) {
+      if (job.cancel) job.status = 'cancelled';
+      else if (job.pause || e.message === 'paused') { job.status = 'paused'; job.paused = true; }
+      else { job.status = 'error'; job.error = e.message; }
+      job.finishedAt = Date.now();
+      persistJobs();
+    }
+  })();
+  return publicJob(job);
+}
+
+export function setDownloadPriority(familyId, quantId, priority = 0) {
+  const job = jobs.get(modelKey(familyId, quantId));
+  if (!job) return null;
+  job.priority = Math.max(0, Math.min(9, Number(priority) || 0));
+  persistJobs();
+  return publicJob(job);
+}
+
 export function cancelDownload(familyId, quantId) {
   const job = jobs.get(modelKey(familyId, quantId));
   if (!job || job.status === 'done' || job.status === 'cancelled') return null;
   job.cancel = true;
+  job.pause = false;
   try {
     job.controller.abort();
   } catch {
@@ -724,15 +874,67 @@ export function scanModels(cfg, families) {
         paramsB: Number(f.paramsB) || 0,
       };
       rec.capabilities = capabilitiesFor(f, q, rec);
+      const mid = rec.modelId;
+      rec.alias = String((cfg.modelAliases || {})[mid] || '');
+      rec.favorite = Array.isArray(cfg.favorites) && cfg.favorites.includes(mid);
+      const note = (cfg.modelNotes || {})[mid];
+      rec.note = note && typeof note === 'object' ? String(note.text || '') : '';
+      rec.stars = note && typeof note === 'object' ? Math.max(0, Math.min(5, Number(note.stars) || 0)) : 0;
+      rec.lastUsedAt = Number((cfg.modelLastUsed || {})[mid]) || 0;
       out.push(rec);
     }
   }
   // 本地导入的模型作为独立条目追加；它们不依赖目录结构。
-  out.push(...scanImported(cfg));
+  const imported = scanImported(cfg);
+  for (const rec of imported) {
+    const mid = rec.modelId || rec.id;
+    rec.alias = String((cfg.modelAliases || {})[mid] || '');
+    rec.favorite = Array.isArray(cfg.favorites) && cfg.favorites.includes(mid);
+    const note = (cfg.modelNotes || {})[mid];
+    rec.note = note && typeof note === 'object' ? String(note.text || '') : '';
+    rec.stars = note && typeof note === 'object' ? Math.max(0, Math.min(5, Number(note.stars) || 0)) : 0;
+    rec.lastUsedAt = Number((cfg.modelLastUsed || {})[mid]) || 0;
+    out.push(rec);
+  }
   return out;
 }
 
 /** 给面板/工具用的一行文件大小描述 */
 export function formatBytes(n) {
   return fmtBytes(n);
+}
+
+// A1-024：空闲时段下载计划。跨天（如 22:00–06:00）按“分钟数落在窗口内”判断。
+let scheduleTimer = null;
+function inScheduleWindow(start, end, now = new Date()) {
+  const minutes = now.getHours() * 60 + now.getMinutes();
+  const parse = (s) => {
+    const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
+    return m ? Math.min(1439, Number(m[1]) * 60 + Number(m[2])) : null;
+  };
+  const a = parse(start);
+  const b = parse(end);
+  if (a === null || b === null) return false;
+  if (a === b) return true;
+  return a < b ? minutes >= a && minutes < b : minutes >= a || minutes < b;
+}
+
+export function startDownloadSchedule(getCfg = loadConfig) {
+  if (scheduleTimer) return scheduleTimer;
+  scheduleTimer = setInterval(() => {
+    let cfg;
+    try { cfg = getCfg(); } catch { return; }
+    const sc = cfg.download?.schedule;
+    if (!sc?.enabled) return;
+    const inWindow = inScheduleWindow(sc.start, sc.end);
+    for (const job of jobs.values()) {
+      if (inWindow && job.status === 'paused') {
+        try { resumeDownload(cfg, job.familyId, job.quantId); } catch { /* ignore */ }
+      } else if (!inWindow && job.status === 'running') {
+        try { pauseDownload(job.familyId, job.quantId); } catch { /* ignore */ }
+      }
+    }
+  }, 60000);
+  scheduleTimer.unref?.();
+  return scheduleTimer;
 }

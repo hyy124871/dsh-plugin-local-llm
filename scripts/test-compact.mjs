@@ -8,6 +8,7 @@ import {
   sectionBudgets,
   measureSections,
   compactMessageSections,
+  compactOptions,
   buildCompactionReport,
   formatCompactionLine,
 } from '../src/compact.mjs';
@@ -96,7 +97,7 @@ const toolResult = (id, s) => ({ role: 'tool', tool_call_id: id, content: s });
   ok(t && t.tool_call_id === 'c9', '工具结果保留 tool_call_id');
 }
 
-// ---- 5. 只超 history：只丢最旧，system 与工具原样，最近两轮保留 ----
+// ---- 5. 只超 history：默认保头删中段，head 跨轮不变 ----
 {
   const sys = { role: 'system', content: text(2000) };
   const messages = [sys];
@@ -113,9 +114,18 @@ const toolResult = (id, s) => ({ role: 'tool', tool_call_id: id, content: s });
   ok(out.messages[0] === sys, 'history 压缩不动 system');
   ok(out.messages.some((m) => m === toolMsg), 'history 压缩不动工具结果');
   ok(out.messages.includes(lastQuestion) && out.messages.includes(lastAnswer), '最近两轮结构保留');
-  ok(!out.messages.some((m) => m.content === messages[1].content), '最旧一轮被丢弃');
+  ok(out.messages.some((m) => m === messages[1]), '保头：最旧一轮被保留');
+  ok(!out.messages.some((m) => m === messages[9]), '中段被删除');
+  ok(out.report.history.action === 'dropped-middle', '记录为删中段 | got=' + out.report.history.action);
+  ok(out.report.history.headKept > 0, '记录 head 条数 | got=' + out.report.history.headKept);
   ok(out.report.history.droppedMessages > 0, '记录丢弃条数');
   ok(out.report.history.protectedLastTwoRounds === true, '标记最近两轮受保护');
+  // 旧模式仍然可用：显式 drop-oldest 时不保留 head。
+  const legacy = compactMessageSections(messages, { system: 6000, history: 4000, tool: 4000 }, { historyMode: 'drop-oldest' });
+  ok(!legacy.messages.some((m) => m === messages[1]), 'drop-oldest 旧模式丢弃最旧一轮');
+  ok(legacy.report.history.action === 'dropped-oldest', '旧模式记录为丢最旧');
+  ok(legacy.report.history.headKept === 0, '旧模式 head 为 0');
+  ok(legacy.messages.includes(lastQuestion) && legacy.messages.includes(lastAnswer), '旧模式最近两轮仍保留');
 }
 
 // ---- 6. 工具消息不会变成孤儿 ----
@@ -214,8 +224,70 @@ const st = { modelName: 'local-2b', modelId: 'local-2b', ctx: 32768, capabilitie
   ok(out.stats.compacted.history.compacted === true, 'payload history 超限被压');
   const kept = out.payload.messages.map((m) => m.content);
   ok(kept.includes('最后问题') && kept.includes('最后回答'), 'payload 最近两轮保留');
-  ok(!kept.includes(messages[1].content), 'payload 最旧一轮被丢');
+  ok(kept.includes(messages[1].content), 'payload 保头：最旧一轮仍在');
+  const keptSet = new Set(kept);
+  const dropped = messages.filter((m, i) => i > 0 && !keptSet.has(m.content));
+  ok(dropped.length > 0, 'payload 中段被删');
+  ok(!dropped.includes(messages[1]), '被删集合里没有最旧一条');
+  const firstTail = out.payload.messages[1 + out.stats.compacted.history.headKept];
+  ok(!firstTail || firstTail.role === 'user' || firstTail.role === 'system', '尾段从 user 边界开始 | got=' + (firstTail && firstTail.role));
   ok(out.stats.compacted.system.compacted === false, 'history 压缩不动 system');
+}
+
+// ---- 12. 前缀稳定：连续两轮压缩后，system + head 一个对象都不变 ----
+{
+  const sys = { role: 'system', content: text(1000) };
+  const base = [sys];
+  for (let i = 1; i <= 10; i += 1) {
+    base.push(user('旧问题' + i + ' ' + text(600)), assistant('旧回答' + i + ' ' + text(600)));
+  }
+  const turn1 = base.concat([user('第 11 轮 ' + text(600)), assistant('第 11 轮答 ' + text(600))]);
+  const turn2 = turn1.concat([user('第 12 轮 ' + text(600)), assistant('第 12 轮答 ' + text(600))]);
+  const budgets = { system: 6000, history: 8000, tool: 4000 };
+  const o1 = compactMessageSections(turn1, budgets);
+  const o2 = compactMessageSections(turn2, budgets);
+  const headLen = o1.report.history.headKept;
+  ok(headLen > 0, '保头模式至少保留一条');
+  ok(o2.report.history.headKept === headLen, '两轮 head 条数一致 | ' + o2.report.history.headKept + ' vs ' + headLen);
+  for (let k = 0; k <= headLen; k += 1) {
+    ok(o1.messages[k] === o2.messages[k], '前缀第 ' + k + ' 条跨轮不变');
+  }
+}
+
+// ---- 13. 协议闭合：压缩后不允许留下悬空的 tool_calls ----
+{
+  const messages = [{ role: 'system', content: text(200) }];
+  for (let i = 1; i <= 8; i += 1) {
+    messages.push(user('问' + i + ' ' + text(400)));
+    messages.push(toolCall('t' + i));
+    messages.push(toolResult('t' + i, text(300)));
+    messages.push(assistant('答' + i + ' ' + text(400)));
+  }
+  messages.push(user('最后'));
+  const out = compactMessageSections(messages, { system: 6000, history: 3000, tool: 4000 });
+  const pending = new Set();
+  for (const m of out.messages) {
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      for (const c of m.tool_calls) pending.add(c.id);
+    }
+    if (m.role === 'tool') pending.delete(m.tool_call_id);
+  }
+  ok(pending.size === 0, '没有悬空的 tool_calls | ' + [...pending].join(','));
+  for (let i = 0; i < out.messages.length; i += 1) {
+    if (out.messages[i].role !== 'tool') continue;
+    const prev = out.messages[i - 1];
+    ok(prev && prev.role !== 'user', 'tool 消息前不是 user | i=' + i);
+  }
+}
+
+// ---- 14. compactOptions：配置映射 ----
+{
+  const o = compactOptions({ gateway: { compactHistoryMode: 'drop-oldest', compactHeadShare: 0.3 } });
+  ok(o.historyMode === 'drop-oldest' && o.headShare === 0.3, '配置映射到 opts');
+  const d = compactOptions({ gateway: {} });
+  ok(d.historyMode === 'head-tail' && d.headShare === 0.5, '默认 head-tail / 0.5');
+  const extra = compactOptions({ gateway: {} }, { reserveSystemTailChars: 120 });
+  ok(extra.reserveSystemTailChars === 120, '保留调用方额外 opts');
 }
 
 // ---- 11. 面板数据源：gatewayStatus 暴露 lastCompaction ----

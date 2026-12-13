@@ -4,21 +4,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  loadConfig, patchConfig, publicConfig, configPath, DATA_DIR,
-  readCatalogCache, defaults,
+  loadConfig, patchConfig, publicConfig, configPath, DATA_DIR, ensureDir,
+  readCatalogCache, defaults, mask, configRecoveryStatus, writeJsonAtomicSync,
 } from './settings.mjs';
 import { allFamilies, evaluate, describe, findFamily } from './catalog.mjs';
 import { detect, diskFree } from './hardware.mjs';
-import { scanModels, startDownload, cancelDownload, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, SOURCES, freeGB, formatBytes, pickMainGguf } from './download.mjs';
+import { scanModels, startDownload, cancelDownload, pauseDownload, resumeDownload, setDownloadPriority, removeModel, listJobs, removeDownloadJob, clearFinishedJobs, startDownloadSchedule, SOURCES, freeGB, formatBytes, pickMainGguf, listRepoFiles, pickQuantFiles, pickMmprojFile } from './download.mjs';
 import { detectRuntime, runtimeJobInfo, downloadRuntime, startServer, stopServer, restartServer, serverStatus, chat, adoptServer, recommendedContext, healthCheck, modelContextLength, readModelMeta, kvSlotsStatus, restoreKvSlotManual, clearKvSlots } from './runtime.mjs';
 import { detectDiskinfer, normalizeEngine, engineLabel, DISKINFER_VERSION } from './diskinfer.mjs';
+import { detectStratum, STRATUM_VERSION } from './stratum.mjs';
 import { contextViewFromServer, formatContextLabel } from './context.mjs';
-import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs } from './gateway.mjs';
-import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey, usageBoard } from './api-service.mjs';
+import { startGateway, stopGateway, restartGateway, gatewayStatus, gatewayBaseURL, setSwitchHandler, beginGatewayMaintenance, endGatewayMaintenance, waitForGatewayIdle, gatewayActiveRequests, gatewayOldestRequestMs, compactLogList } from './gateway.mjs';
+import { startApiService, stopApiService, restartApiService, apiServiceStatus, apiServiceKey, newApiServiceKey, usageBoard, hashApiServiceKey, maskApiServiceKey, keyStats, apiRequestLogs, createApiServiceKey, revokeApiServiceKey, rotateApiServiceKey, ensureApiCertificate } from './api-service.mjs';
+import { audit, auditList, redactObject, readOnlyBlocked, lanSafety, privilegeInfo, uacAdvice, bodyLimitBytes, privacyModePolicy, checkSpawn, toolSandboxPolicy, checkToolPath } from './security.mjs';
+import { zonesFromConfig, scanZones, cleanCache, cacheCleanTargets, buildInventory, createBackupBundle, restoreBackupBundle, migrationBundle, privacyStatement, licenseInfo, commercialPrompt, minorPolicy, retentionPolicies, retentionPlan, secureErase, confirmPhrase, confirmMatches, thirdPartyNoticesMarkdown, thirdPartyNotices, hardenPermissions, telemetryPolicy, checkOutbound, networkAudit, auditCsv } from './privacy.mjs';
 import { listMediaJobs, startMediaDownload, cancelMediaDownload, removeMediaJob, clearMediaJobs, scanMedia, mediaPaths } from './media.mjs';
-import { mediaEngineStatus, ensureMediaRuntime, ensureFfmpeg, generateMedia, mediaModelList } from './media-engine.mjs';
+import { mediaEngineStatus, ensureMediaRuntime, ensureFfmpeg, generateMedia, mediaModelList, mediaApiTest } from './media-engine.mjs';
+import { telaStatus, ensureTela, stopTela } from './tela.mjs';
 import { MEDIA_FAMILIES, MEDIA_SOURCES } from './media-catalog.mjs';
 import { setHost as setHarnessHost, syncProvider, setDefaultModel, restoreDefaultModel, harnessStatus, resetDefaultIfMissing, currentDefaultModel, compactionDebug } from './harness.mjs';
 import { importPath, scanImported, removeImported } from './importer.mjs';
@@ -31,6 +36,7 @@ import { budgetView, formatBudgetLine } from './budget.mjs';
 import { benchHistory, costEstimate, healthReport, runBench, specBenchStatus, saveSpecBench, writeCardFile } from './bench.mjs';
 import { ragStatus, buildRagIndex, retrieve, clearRagIndex } from './rag.mjs';
 import { buildRepoMap } from './repomap.mjs';
+import { modelHealth } from './model-health.mjs';
 import { audioStatus, transcribe, tts, shiftSrt } from './audio.mjs';
 import { quantizeStatus, startQuantize, cancelQuantize } from './quantize.mjs';
 import { listReplay, getReplay, replay as replayRequest, compareReplay } from './replay.mjs';
@@ -40,13 +46,27 @@ import { runToolDrill } from './drill.mjs';
 import { mediaGallery, setMediaFavorite, deleteMediaOutput, cancelMediaGeneration } from './media-engine.mjs';
 import { buildDiagnostics } from './diagnostics.mjs';
 import { scanExternal, importExternal } from './external-import.mjs';
+import { driverStatus, installDriver, detectMagnitude } from './drivers.mjs';
 
-const VERSION = '1.0.5';
+const VERSION = '1.0.6-Beta';
+const MODULE_STARTED_AT = Date.now();
+const BOOT_FILE = path.join(DATA_DIR, 'boot.json');
 let rootCtx = null;
 let booted = false;
 let bootError = null;
 let syncing = false;
 let lastSyncTry = 0;
+let lastBootReport = null;
+
+export function bootReport() {
+  return lastBootReport;
+}
+
+function writeBootReport(report) {
+  lastBootReport = report;
+  try { writeJsonAtomicSync(BOOT_FILE, report); } catch { /* 诊断文件写失败不阻断启动 */ }
+  return report;
+}
 
 export function setContext(ctx) {
   rootCtx = ctx;
@@ -418,16 +438,25 @@ async function switchDefaultModel(cfg, rec, effort) {
 }
 
 export async function boot() {
-  if (booted) return { ok: true, already: true };
+  if (booted) return { ok: true, already: true, boot: lastBootReport };
+  const startedAt = Date.now();
+  const stages = {};
+  const mark = (name, at = Date.now()) => { stages[name] = Math.max(0, at - startedAt); };
+  stages.pluginLoad = Math.max(0, startedAt - MODULE_STARTED_AT);
   booted = true;
   const cfg = loadConfig();
+  mark('configRead');
   userPaused = Boolean(cfg.runtime.pausedByUser);
   try {
     await adoptServer(cfg);
+    mark('runtimeProbe');
     await startGateway(cfg);
+    mark('gatewayStart');
     await startApiService(cfg);
+    mark('apiStart');
     setSwitchHandler(handleGatewaySwitch);
     startModelWatcher();
+    mark('watcher');
     // 给 Harness provider 的端点用网关真实端口，随后异步同步一次。
     setTimeout(() => { bgSync().catch(() => {}); }, 300);
     // 自动启动优先使用 Harness 当前默认的本地模型，而不是上次服务路径；
@@ -437,10 +466,13 @@ export async function boot() {
     let startModelId = 'local-last';
     let startDiskStream = false;
     let startEngineHint = '';
+    let models = [];
     try {
+      models = currentModels(cfg);
+      mark('scan');
       const def = currentDefaultModel();
       if (def && def.provider === 'local-llm') {
-        const rec = currentModels(cfg).find((m) => m.modelId === def.model || m.quantId === def.model);
+        const rec = models.find((m) => m.modelId === def.model || m.quantId === def.model);
         if (rec && rec.firstGguf) {
           startPath = rec.firstGguf;
           startName = `${rec.familyName || '本地'} ${rec.label || ''}`.trim();
@@ -450,7 +482,8 @@ export async function boot() {
         }
       }
     } catch { /* 首次启动 host 还没注入时保持 lastModelPath */ }
-    if (cfg.runtime.autoStart && !cfg.runtime.pausedByUser && startPath && fs.existsSync(startPath)) {
+    const autoStartScheduled = Boolean(cfg.runtime.autoStart && !cfg.runtime.pausedByUser && startPath && fs.existsSync(startPath));
+    if (autoStartScheduled) {
       setTimeout(() => {
         // 1.5 秒内用户可能已经点了「停止」；定时器触发时必须重新读配置。
         // 已经 adopt 到运行中的 server 也不能再起一个，否则热重载一次就多一个进程。
@@ -465,10 +498,33 @@ export async function boot() {
           .catch(() => {});
       }, 1500);
     }
-    return { ok: true, gateway: gatewayStatus(), apiService: apiServiceStatus(), server: serverStatus() };
+    const totalMs = Date.now() - MODULE_STARTED_AT;
+    const report = writeBootReport({
+      at: new Date().toISOString(),
+      status: 'ok',
+      totalMs,
+      stages,
+      slow: Object.entries(stages).filter(([, ms]) => ms > 500).map(([name, ms]) => ({ name, ms })),
+      autoStartScheduled,
+      gateway: gatewayStatus(),
+      apiService: apiServiceStatus(),
+      server: serverStatus(),
+      configRecovery: configRecoveryStatus(),
+    });
+    return { ok: true, boot: report, gateway: gatewayStatus(), apiService: apiServiceStatus(), server: serverStatus() };
   } catch (e) {
     bootError = e.message;
-    return { ok: false, error: e.message };
+    const totalMs = Date.now() - MODULE_STARTED_AT;
+    writeBootReport({
+      at: new Date().toISOString(),
+      status: 'error',
+      totalMs,
+      stages,
+      slow: Object.entries(stages).filter(([, ms]) => ms > 500).map(([name, ms]) => ({ name, ms })),
+      error: e.message,
+      configRecovery: configRecoveryStatus(),
+    });
+    return { ok: false, error: e.message, boot: lastBootReport };
   }
 }
 
@@ -500,6 +556,7 @@ export async function snapshot(opts = {}) {
       modelName: (server.status === 'running' ? server.modelName : '') || lastReq?.modelName || '',
       at: lastReq?.at || '',
       requested: Boolean(lastReq),
+      sections: lastReq?.sections || null,
     });
     budget.modelId = lastReq?.modelId || '';
     budget.label = formatBudgetLine(budget);
@@ -516,10 +573,13 @@ export async function snapshot(opts = {}) {
       at: new Date().toISOString(),
       config: publicConfig(cfg),
       platform: `${process.platform} ${os.release()}`,
+      boot: lastBootReport,
+      configRecovery: configRecoveryStatus(),
       server,
       runtime: { server },
       gateway,
       budget,
+      compactLog: compactLogList(5),
       tokens: tokenState(),
       apiService: apiServiceStatus(),
       harness: harnessStatus(),
@@ -587,6 +647,7 @@ export async function snapshot(opts = {}) {
     modelName: budgetModel,
     at: lastReq?.at || '',
     requested: Boolean(lastReq),
+    sections: lastReq?.sections || null,
   });
   budget.modelId = lastReq?.modelId || '';
   budget.label = formatBudgetLine(budget);
@@ -635,6 +696,8 @@ export async function snapshot(opts = {}) {
     config: publicConfig(cfg),
     configPath: configPath(),
     dataDir: DATA_DIR,
+    boot: lastBootReport,
+    configRecovery: configRecoveryStatus(),
     platform: `${process.platform} ${os.release()}`,
     hardware: hw,
     disk,
@@ -652,6 +715,11 @@ export async function snapshot(opts = {}) {
     apiService,
     media: {
       ...cfg.media,
+      api: {
+        ...(cfg.media && cfg.media.api ? cfg.media.api : {}),
+        apiKey: '',
+        apiKeyMasked: mask(cfg.media?.api?.apiKey),
+      },
       ...mediaPathsInfo,
       families: media,
       jobs: mediaJobs,
@@ -664,19 +732,25 @@ export async function snapshot(opts = {}) {
       ...runtime,
       engine: normalizeEngine(cfg.runtime?.engine),
       engineLabel: engineLabel(cfg.runtime?.engine),
-      // 两个引擎都探测：面板同时显示 llama.cpp 与 diskinfer 的可用性，
+      // 三个引擎都探测：面板同时显示 llama.cpp / diskinfer / Stratum 的可用性，
       // 切换引擎后不必等重新检测。
       disk: detectDiskinfer(cfg),
       diskVersion: DISKINFER_VERSION,
+      stratum: detectStratum(cfg),
+      stratumVersion: STRATUM_VERSION,
       job: runtimeJobInfo(),
       server,
       versionLabel: runtime.version || runtime.build || '',
     },
+    // 驱动设置：Stratum / Magnitude / llama.cpp / sd.cpp / ffmpeg / Tela 的统一状态与安装结果。
+    drivers: driverStatus(cfg),
+    magnitude: detectMagnitude(cfg),
     gateway,
     // D2：token 计数来源（估算 / 运行时精确），面板「上下文」卡据此显示切换状态。
     tokens: tokenState(),
     // D5：上下文预算（已用 / 剩余 / 预测输出），面板「预算」区直接渲染。
     budget,
+    compactLog: compactLogList(5),
     supply: {
       ...cfg.supply,
       activeModel: supplyModel ? {
@@ -812,7 +886,7 @@ async function pickDirectory() {
 const SAFE_PATCH_KEYS = new Set([
   'modelsDir', 'extraModelDirs', 'source', 'hfToken', 'download', 'runtime', 'gateway', 'harness',
   'apiKey', 'apiService', 'media', 'customModels', 'importedModels', 'placements', 'enabled', 'supply',
-  'lab', 'rag', 'repomap', 'audio', 'selfUpdate',
+  'lab', 'rag', 'repomap', 'audio', 'selfUpdate', 'privacy',
 ]);
 
 function sanitizePatch(body) {
@@ -827,11 +901,24 @@ function assertOnline(cfg, actionLabel) {
   if (cfg.supply && cfg.supply.offlineOnly === true) {
     throw new Error('纯本地模式已开启：已禁止' + actionLabel + '，请先在「性能与资源」关闭纯本地模式。');
   }
+  if (cfg.privacy && cfg.privacy.offlineOnly === true) {
+    throw new Error('完全离线模式已开启：已禁止' + actionLabel + '，请先在「隐私与数据」关闭完全离线。');
+  }
 }
 
 export async function action(body = {}) {
   const type = String(body.type || body.action || '').trim();
   const cfg = loadConfig();
+  // B9-026：只读模式在动作入口统一拦截；patch 单独处理，允许“关闭只读”这一种写操作。
+  if (type !== 'patch') {
+    const ro = readOnlyBlocked(cfg, type);
+    if (ro.blocked) throw Object.assign(new Error(ro.reason), { code: 'READ_ONLY' });
+  }
+  // BUG-07：未成年人模式以前只在面板里显示“已限制生成”，实际不拦任何动作。
+  // 这里把生成类入口真正拦住；对话输入另由 gateway 的敏感词扫描处理。
+  if (cfg.privacy?.minorMode === true && ['mediaGenerate', 'mediaQueueAdd', 'audioTts', 'audioShift'].includes(type)) {
+    throw Object.assign(new Error('未成年人模式已开启：图片/视频/音频生成已被拦截，可在「隐私与数据」关闭该模式'), { code: 'MINOR_BLOCKED' });
+  }
   switch (type) {
     case 'snapshot':
     case 'state':
@@ -857,8 +944,46 @@ export async function action(body = {}) {
     }
 
     case 'patch': {
+      if (cfg.lab?.readOnly) {
+        const raw = body.patch && typeof body.patch === 'object' ? body.patch : {};
+        const onlyUnlock = Object.keys(raw).length === 1 && raw.lab && typeof raw.lab === 'object'
+          && Object.keys(raw.lab).length === 1 && raw.lab.readOnly === false;
+        if (!onlyUnlock) throw Object.assign(new Error('只读模式已开启：先关闭只读模式才能修改配置'), { code: 'READ_ONLY' });
+      }
       const patch = sanitizePatch(body.patch || {});
+      // 面板回显的是掩码；用户没改密钥时不要用掩码覆盖真实值。
+      if (patch.media && patch.media.api && String(patch.media.api.apiKey || '').includes('••••')) {
+        delete patch.media.api.apiKey;
+      }
+      // B9-001：面板/外部写入的 API Key 立即转哈希，不再把明文落进 config.json。
+      // 旧格式配置仍由 api-service 双读兼容；用户点“随机生成”或手填新 Key 后才会轮换。
+      if (patch.apiService && Object.prototype.hasOwnProperty.call(patch.apiService, 'apiKey')) {
+        const raw = String(patch.apiService.apiKey || '').trim();
+        if (!raw || raw.includes('••••')) {
+          delete patch.apiService.apiKey;
+        } else {
+          const salt = crypto.randomBytes(16).toString('hex');
+          const entry = {
+            id: 'key-' + crypto.randomBytes(3).toString('hex'),
+            name: '手填 Key',
+            hash: hashApiServiceKey(raw, salt),
+            salt,
+            prefix: raw.slice(0, 8),
+            mask: maskApiServiceKey(raw),
+            scopes: ['chat', 'images', 'audio', 'admin'],
+            quota: 0,
+            enabled: true,
+            createdAt: new Date().toISOString(),
+          };
+          const keys = [...(Array.isArray(cfg.apiService?.keys) ? cfg.apiService.keys : []), entry].slice(-10);
+          patch.apiService.keys = keys;
+          patch.apiService.apiKey = '';
+          patch.apiService.keyMask = entry.mask;
+          patch.apiService.keyId = entry.id;
+        }
+      }
       if (!Object.keys(patch).length) throw new Error('没有可写入的字段');
+      audit('config.patch', { keys: Object.keys(patch), patch: redactObject(patch) });
       const next = patchConfig(patch);
       if ('apiService' in patch) await restartApiService(next);
       // 路径/上下文变化后 provider 的 model 列表要跟着更新。
@@ -899,12 +1024,188 @@ export async function action(body = {}) {
       return { ok: true, ...evaluate(hw, hw?.disk?.freeGB ?? 0, cfg.customModels, cache.families) };
     }
 
+    case 'setAlias': {
+      const id = String(body.modelId || '').trim();
+      if (!id) return { ok: false, error: '缺少模型 ID' };
+      const aliases = { ...(cfg.modelAliases || {}) };
+      const alias = String(body.alias || '').trim().slice(0, 64);
+      if (alias) aliases[id] = alias; else delete aliases[id];
+      patchConfig({ modelAliases: aliases });
+      return { ok: true, modelId: id, alias };
+    }
+
+    case 'favorite': {
+      const id = String(body.modelId || '').trim();
+      if (!id) return { ok: false, error: '缺少模型 ID' };
+      const list = Array.isArray(cfg.favorites) ? cfg.favorites.slice() : [];
+      const at = list.indexOf(id);
+      if (at >= 0) list.splice(at, 1); else list.push(id);
+      patchConfig({ favorites: list });
+      return { ok: true, modelId: id, favorite: at < 0, favorites: list };
+    }
+
+    case 'setNote': {
+      const id = String(body.modelId || '').trim();
+      if (!id) return { ok: false, error: '缺少模型 ID' };
+      const notes = { ...(cfg.modelNotes || {}) };
+      const text = String(body.text || '').slice(0, 2000);
+      const stars = Math.max(0, Math.min(5, Number(body.stars) || 0));
+      if (!text && !stars) delete notes[id];
+      else notes[id] = { text, stars, updatedAt: Date.now() };
+      patchConfig({ modelNotes: notes });
+      return { ok: true, modelId: id, note: notes[id] || null };
+    }
+
+    case 'exportModels': {
+      const models = scanModels(cfg, allFamilies(cfg.customModels, readCatalogCache().families));
+      const rows = models.map((m) => ({
+        name: m.alias || m.familyName || m.name || m.id || '',
+        quant: m.label || '',
+        sizeGB: m.gb ?? m.sizeGB ?? 0,
+        path: m.dir || m.path || '',
+        capabilities: Array.isArray(m.capabilities?.features) ? m.capabilities.features.join('|') : '',
+        lastUsedAt: m.lastUsedAt ? new Date(m.lastUsedAt).toISOString() : '',
+        stars: m.stars || 0,
+      }));
+      const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+      const csv = '\uFEFF' + ['名称,量化,体积GB,路径,能力,最后使用,评分'].join(',') + '\n'
+        + rows.map((r) => [r.name, r.quant, r.sizeGB, r.path, r.capabilities, r.lastUsedAt, r.stars].map(esc).join(',')).join('\n');
+      return { ok: true, csv, json: JSON.stringify(rows, null, 2), count: rows.length };
+    }
+
+    case 'exportConfigSafe': {
+      const safe = redactObject(loadConfig());
+      return { ok: true, json: JSON.stringify(safe, null, 2), fileName: 'config-redacted.json' };
+    }
+
+    case 'npmAudit': {
+      const r = spawnSync('npm', ['audit', '--json', '--omit=dev'], {
+        cwd: path.dirname(configPath()), encoding: 'utf8', timeout: 60000, windowsHide: true,
+      });
+      let report = null;
+      try { report = JSON.parse(r.stdout || '{}'); } catch { report = { raw: String(r.stdout || '').slice(0, 4000) }; }
+      return { ok: r.status === 0 || Boolean(report?.metadata), status: r.status, report };
+    }
+
+    case 'cleanupPlan': {
+      const models = scanModels(cfg, allFamilies(cfg.customModels, readCatalogCache().families));
+      const runningId = String(serverStatus()?.modelId || '');
+      const defaultId = String(currentDefaultModel() || '');
+      const favorites = Array.isArray(cfg.favorites) ? cfg.favorites : [];
+      const items = models
+        .filter((m) => {
+          const mid = m.modelId || (m.familyId ? m.familyId + '@' + m.quantId : m.id);
+          return !favorites.includes(mid) && mid !== runningId && mid !== defaultId;
+        })
+        .map((m) => ({
+          modelId: m.modelId || (m.familyId ? m.familyId + '@' + m.quantId : m.id),
+          familyId: m.familyId || '',
+          quantId: m.quantId || '',
+          importedId: m.familyId ? '' : m.id,
+          name: m.alias || m.familyName || m.name || m.id,
+          quant: m.label || '',
+          bytes: Number(m.bytes) || 0,
+          lastUsedAt: Number(m.lastUsedAt) || 0,
+          dir: m.dir || m.path || '',
+        }))
+        .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      return { ok: true, items, freeableGB: Math.round(items.reduce((s, x) => s + x.bytes, 0) / 1073741824 * 100) / 100 };
+    }
+
+    case 'cleanupApply': {
+      const ids = Array.isArray(body.modelIds) ? body.modelIds : [];
+      if (!ids.length) return { ok: false, error: '没有选择要清理的模型' };
+      const models = scanModels(cfg, allFamilies(cfg.customModels, readCatalogCache().families));
+      const runningId = String(serverStatus()?.modelId || '');
+      const favorites = Array.isArray(cfg.favorites) ? cfg.favorites : [];
+      const removed = [];
+      for (const id of ids) {
+        const rec = models.find((m) => (m.modelId || (m.familyId ? m.familyId + '@' + m.quantId : m.id)) === id);
+        if (!rec) continue;
+        const mid = rec.modelId || (rec.familyId ? rec.familyId + '@' + rec.quantId : rec.id);
+        if (mid === runningId || favorites.includes(mid)) continue;
+        try {
+          if (rec.familyId) removeModel(cfg, rec.familyId, rec.quantId, allFamilies(cfg.customModels, readCatalogCache().families));
+          else removeImported(cfg, rec.id, { deleteFiles: true });
+          removed.push(mid);
+        } catch (e) { /* 单个失败不阻断 */ }
+      }
+      return { ok: true, removed, models: scanModels(loadConfig(), allFamilies(loadConfig().customModels, readCatalogCache().families)) };
+    }
+
+    case 'modelHealth': {
+      const models = scanModels(cfg, allFamilies(cfg.customModels, readCatalogCache().families));
+      const target = models.find((m) => (m.modelId || (m.familyId ? m.familyId + '@' + m.quantId : m.id)) === body.modelId)
+        || models.find((m) => m.familyId === body.familyId && m.quantId === body.quantId);
+      if (!target) return { ok: false, error: '找不到这个已下载模型' };
+      return { ok: true, health: modelHealth(target) };
+    }
+
+    case 'downloadPlan': {
+      assertOnline(cfg, '联网查询模型仓库');
+      const { family, quant } = describe(body.familyId, body.quantId, cfg.customModels, readCatalogCache().families);
+      const all = await listRepoFiles(family.repo, cfg, { force: true });
+      const picked = pickQuantFiles(all, quant, family);
+      const mmproj = pickMmprojFile(all, quant);
+      const bytes = picked.reduce((s, f) => s + Number(f.size || 0), 0) + (mmproj ? Number(mmproj.size || 0) : 0);
+      return {
+        ok: true,
+        repo: family.repo,
+        bytes,
+        gb: Math.round((bytes / 1073741824) * 100) / 100,
+        minGB: Math.round((bytes / 1073741824) * 0.92 * 100) / 100,
+        maxGB: Math.round((bytes / 1073741824) * 1.08 * 100) / 100,
+        peakGB: Math.round((bytes / 1073741824) * 1.3 * 100) / 100,
+        freeGB: freeGB(cfg.modelsDir),
+        files: picked.map((f) => ({ path: f.path, size: f.size, required: true }))
+          .concat(mmproj ? [{ path: mmproj.path, size: mmproj.size, required: false, mmproj: true }] : []),
+        okSpace: freeGB(cfg.modelsDir) === null || freeGB(cfg.modelsDir) * 1073741824 >= bytes * 1.3,
+      };
+    }
+
+    case 'repoTree': {
+      assertOnline(cfg, '联网浏览模型仓库');
+      const repo = String(body.repo || '').trim();
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { ok: false, error: '仓库格式应为 作者/仓库' };
+      const all = await listRepoFiles(repo, cfg, { force: true });
+      return { ok: true, repo, files: all.map((f) => ({ path: f.path, size: f.size, gguf: /\.gguf$/i.test(f.path) })) };
+    }
+
+    case 'parseLink': {
+      const raw = String(body.url || '').trim();
+      const m = raw.match(/^https?:\/\/(?:www\.)?huggingface\.co\/([\w.-]+\/[\w.-]+)\/(blob|tree|resolve)\/([^/]+)\/?(.*)$/i);
+      if (!m) return { ok: false, error: '只支持 huggingface.co 的 blob/tree/resolve 链接' };
+      return { ok: true, repo: m[1], kind: m[2], revision: m[3], path: m[4] || '' };
+    }
+
+    case 'checkToken': {
+      const token = String(body.token || cfg.hfToken || '').trim();
+      if (!token) return { ok: false, error: '没有配置 HF Token' };
+      try {
+        const res = await fetch('https://huggingface.co/api/whoami-v2', { headers: { authorization: 'Bearer ' + token } });
+        const json = await res.json().catch(() => ({}));
+        if (res.status === 401) return { ok: false, error: 'Token 无效（401）' };
+        return { ok: res.ok, status: res.status, name: json.name || json.user?.name || '', orgs: json.orgs || [] };
+      } catch (e) {
+        return { ok: false, error: '网络不可达：' + e.message };
+      }
+    }
+
     case 'download': {
       assertOnline(cfg, '联网下载模型');
       const { family, quant } = describe(body.familyId, body.quantId, cfg.customModels, readCatalogCache().families);
-      const job = await startDownload(cfg, family, quant, { dir: body.dir, source: body.source, force: Boolean(body.force) });
+      const job = await startDownload(cfg, family, quant, { dir: body.dir, source: body.source, priority: body.priority, force: Boolean(body.force) });
       return { ok: true, job, jobs: listJobs() };
     }
+
+    case 'pause':
+      return { ok: true, job: pauseDownload(body.familyId, body.quantId), jobs: listJobs() };
+
+    case 'resume':
+      return { ok: true, job: resumeDownload(cfg, body.familyId, body.quantId), jobs: listJobs() };
+
+    case 'dlPriority':
+      return { ok: true, job: setDownloadPriority(body.familyId, body.quantId, body.priority), jobs: listJobs() };
 
     case 'cancel':
       return { ok: true, job: cancelDownload(body.familyId, body.quantId) };
@@ -954,6 +1255,24 @@ export async function action(body = {}) {
       bgSync().catch(() => {});
       return { ok: true, engine: mediaEngineStatus(cfg), exe };
     }
+
+    case 'mediaApiTest': {
+      assertOnline(cfg, '测试云端媒体 API');
+      const result = await mediaApiTest(cfg);
+      const engine = mediaEngineStatus(cfg);
+      return { ok: true, api: { ...engine.api, models: result.models || [] }, count: result.count || 0, models: result.models || [] };
+    }
+
+    case 'mediaTelaStatus':
+      return { ok: true, tela: await telaStatus(cfg) };
+
+    case 'mediaTelaStart': {
+      const started = await ensureTela(cfg);
+      return { ok: true, started, tela: await telaStatus(cfg) };
+    }
+
+    case 'mediaTelaStop':
+      return { ok: true, stopped: await stopTela(cfg), tela: await telaStatus(cfg) };
 
     case 'mediaFfmpegEnsure': {
       assertOnline(cfg, '下载 ffmpeg');
@@ -1012,7 +1331,7 @@ export async function action(body = {}) {
         if (hit) rec.firstGguf = hit.firstGguf;
       }
       const model = { path: rec.firstGguf || rec.path, name: `${rec.familyName || '本地'} ${rec.label || ''}`.trim(), modelId: rec.modelId, familyId: rec.familyId, quantId: rec.quantId, diskStream: Boolean(rec.diskStream), engineHint: String(rec.engineHint || '') };
-      patchConfig({ runtime: { lastModelPath: model.path } });
+      patchConfig({ runtime: { lastModelPath: model.path }, modelLastUsed: { ...(cfg.modelLastUsed || {}), ...(model.modelId ? { [model.modelId]: Date.now() } : {}) } });
       switchBusy = true;
       watchGeneration += 1;
       if (!(await waitForWatchIdle(15000))) {
@@ -1145,6 +1464,14 @@ export async function action(body = {}) {
       return { ok: true, job };
     }
 
+    case 'driverInstall': {
+      const result = await installDriver(loadConfig(), body);
+      return { ok: true, ...result, drivers: driverStatus(loadConfig()) };
+    }
+
+    case 'driverStatus':
+      return { ok: true, drivers: driverStatus(loadConfig()) };
+
     case 'runtimePath':
       if (body.path) {
         const next = patchConfig({ runtime: { path: String(body.path) } });
@@ -1225,7 +1552,38 @@ export async function action(body = {}) {
     }
 
     case 'compactionDebug':
-      return { ok: true, compaction: compactionDebug() };
+      return { ok: true, compaction: compactionDebug(), history: compactLogList(20) };
+
+    case 'compactLog':
+      return { ok: true, rows: compactLogList(Number(body.limit) || 20) };
+
+    case 'addPin': {
+      const text = String(body.text || '').trim().slice(0, 2000);
+      if (!text) return { ok: false, error: '钉住内容不能为空' };
+      const pins = (Array.isArray(cfg.pins) ? cfg.pins.slice() : [])
+        .concat([{ id: 'pin-' + crypto.randomBytes(4).toString('hex'), text, createdAt: Date.now() }]).slice(-30);
+      patchConfig({ pins });
+      return { ok: true, pins };
+    }
+
+    case 'removePin': {
+      const pins = (Array.isArray(cfg.pins) ? cfg.pins : []).filter((p) => p && p.id !== body.id);
+      patchConfig({ pins });
+      return { ok: true, pins };
+    }
+
+    case 'setMemory': {
+      const enabled = body.enabled === undefined ? Boolean(cfg.memory?.enabled) : Boolean(body.enabled);
+      const facts = body.facts === undefined
+        ? (Array.isArray(cfg.memory?.facts) ? cfg.memory.facts : [])
+        : (Array.isArray(body.facts) ? body.facts : []).map((f) => ({ text: String(f.text || f).slice(0, 500), at: Date.now() })).slice(0, 50);
+      patchConfig({ memory: { enabled, facts } });
+      return { ok: true, memory: { enabled, facts } };
+    }
+
+    case 'clearMemory':
+      patchConfig({ memory: { enabled: Boolean(cfg.memory?.enabled), facts: [] } });
+      return { ok: true };
 
     case 'setDefault': {
       const models = currentModels(cfg);
@@ -1273,6 +1631,51 @@ export async function action(body = {}) {
       const key = newApiServiceKey();
       await restartApiService(loadConfig());
       return { ok: true, key, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceKeys':
+      return { ok: true, keys: keyStats(loadConfig()) };
+
+    case 'apiServiceCreateKey': {
+      const made = createApiServiceKey({
+        name: body.name, scopes: body.scopes, models: body.models,
+        quota: body.quota, expiresAt: body.expiresAt, expiresInDays: body.expiresInDays,
+      });
+      await restartApiService(loadConfig());
+      return { ok: true, key: made.key, entry: made.entry, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceRevokeKey': {
+      const count = revokeApiServiceKey(String(body.id || ''));
+      await restartApiService(loadConfig());
+      return { ok: true, remaining: count, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceRotateKey': {
+      const made = rotateApiServiceKey(String(body.id || ''), Number(body.graceHours) || 24);
+      await restartApiService(loadConfig());
+      return { ok: true, ...made, apiService: apiServiceStatus() };
+    }
+
+    case 'apiServiceLogs':
+      return { ok: true, logs: apiRequestLogs(Number(body.limit) || 100), audit: auditList(Number(body.limit) || 50) };
+
+    case 'apiServiceHttps': {
+      const want = body.enabled !== false;
+      if (want) {
+        const cert = ensureApiCertificate(loadConfig());
+        if (!cert.ok) throw new Error(cert.error || '证书生成失败');
+        patchConfig({ apiService: { https: true, httpsCert: cert.pfx, httpsKey: cert.pass } });
+      } else {
+        patchConfig({ apiService: { https: false } });
+      }
+      const st = await restartApiService(loadConfig());
+      return { ok: true, apiService: st };
+    }
+
+    case 'apiServiceSelfTest': {
+      const st = apiServiceStatus();
+      return { ok: true, localURL: st.localURL, baseURL: st.baseURL, port: st.port, running: st.running, reachable: st.running };
     }
 
     case 'modelHealth': {
@@ -1500,6 +1903,196 @@ export async function action(body = {}) {
       return { ok: true, modelSettings: all };
     }
 
+    case 'privacySnapshot': {
+      const zones = zonesFromConfig(cfg);
+      return {
+        ok: true,
+        usage: scanZones(zones),
+        policy: {
+          telemetry: telemetryPolicy(cfg),
+          offline: cfg.privacy?.offlineOnly === true || cfg.supply?.offlineOnly === true,
+          minor: minorPolicy(cfg),
+          retention: retentionPolicies(cfg),
+          cacheKeepRecentHours: Number(cfg.privacy?.cacheKeepRecentHours) || 0,
+          privacyMode: privacyModePolicy(cfg),
+          aiMark: cfg.privacy?.aiMark !== false,
+          networkGuard: cfg.privacy?.networkGuard === true,
+          networkWhitelist: Array.isArray(cfg.privacy?.networkWhitelist) ? cfg.privacy.networkWhitelist : [],
+        },
+        posture: {
+          lan: lanSafety(cfg),
+          bodyLimitBytes: bodyLimitBytes(cfg),
+          readOnly: cfg.lab?.readOnly === true,
+          privilege: privilegeInfo(),
+        },
+        statement: privacyStatement(),
+        netAudit: networkAudit(30),
+        audit: auditList(50),
+        inventoryBytes: buildInventory(zones, { maxEntries: 20000 }).totalBytes,
+      };
+    }
+
+    case 'privacyCleanCache': {
+      const targets = cacheCleanTargets(zonesFromConfig(cfg));
+      // keepRecentMs 以前是死参数：调用方不传，永远全删。现在从配置/请求读取小时数。
+      const hours = Math.max(0, Math.min(720, Number(body.keepRecentHours ?? cfg.privacy?.cacheKeepRecentHours) || 0));
+      const result = cleanCache(targets, { dryRun: body.dryRun === true, keepRecentMs: hours * 3600000 });
+      if (!body.dryRun) audit('privacy.cache_clean', { files: result.removedFiles, bytes: result.removedBytes, errors: result.errors.length });
+      return { ok: true, ...result };
+    }
+
+    case 'privacyInventory': {
+      const inventory = buildInventory(zonesFromConfig(cfg));
+      if (body.save !== true) return { ok: true, ...inventory };
+      const dir = path.join(DATA_DIR, 'exports');
+      ensureDir(dir);
+      const file = path.join(dir, `inventory-${new Date().toISOString().slice(0, 10)}.json`);
+      writeJsonAtomicSync(file, inventory);
+      audit('privacy.inventory_export', { file: path.basename(file), bytes: inventory.totalBytes });
+      return { ok: true, ...inventory, file };
+    }
+
+    case 'privacyBackup': {
+      const passphrase = String(body.passphrase || '');
+      if (passphrase.length < 4) throw new Error('备份口令至少 4 位');
+      const models = currentModels(cfg).map((m) => ({ id: m.modelId, name: m.name || m.modelId, path: m.firstGguf || '', quant: m.quantId || '' }));
+      const bundle = createBackupBundle({ config: publicConfig(cfg), audit: auditList(1000), compactLog: compactLogList(200), models }, passphrase);
+      const dir = path.join(DATA_DIR, 'backups');
+      ensureDir(dir);
+      const file = path.join(dir, `backup-${new Date().toISOString().replace(/[:.]/g, '-')}.dslbackup`);
+      writeJsonAtomicSync(file, bundle);
+      patchConfig({ privacy: { lastBackupAt: new Date().toISOString() } });
+      audit('privacy.backup', { file: path.basename(file), bytes: fs.statSync(file).size });
+      return { ok: true, file, manifest: bundle.manifest };
+    }
+
+    case 'privacyRestore': {
+      const file = path.resolve(String(body.file || ''));
+      if (!file.startsWith(path.resolve(DATA_DIR) + path.sep)) throw new Error('只允许恢复数据目录 backups 下的备份');
+      const bundle = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const payload = restoreBackupBundle(bundle, String(body.passphrase || ''));
+      return { ok: true, payload, note: '恢复只返回内容预览；写回配置需手动确认' };
+    }
+
+    case 'privacyMigrate': {
+      const bundle = migrationBundle({ config: publicConfig(cfg), models: currentModels(cfg).map((m) => ({ id: m.modelId, path: m.firstGguf || '', quant: m.quantId || '' })) });
+      if (body.save !== true) return { ok: true, bundle };
+      const dir = path.join(DATA_DIR, 'exports');
+      ensureDir(dir);
+      const file = path.join(dir, `migration-${new Date().toISOString().slice(0, 10)}.json`);
+      writeJsonAtomicSync(file, bundle);
+      return { ok: true, bundle, file };
+    }
+
+    case 'privacyAudit': {
+      const rows = auditList(Math.min(500, Number(body.limit) || 100));
+      if (body.format === 'csv') {
+        const dir = path.join(DATA_DIR, 'exports');
+        ensureDir(dir);
+        const file = path.join(dir, `audit-${Date.now()}.csv`);
+        fs.writeFileSync(file, auditCsv(rows), 'utf8');
+        return { ok: true, file, rows: rows.length };
+      }
+      return { ok: true, rows };
+    }
+
+    case 'privacyNetAudit':
+      return { ok: true, rows: networkAudit(Math.min(500, Number(body.limit) || 100)) };
+
+    case 'privacyCheckHost': {
+      const result = checkOutbound(body.url || '', cfg);
+      return { ok: true, ...result };
+    }
+
+    case 'privacyHarden': {
+      const result = hardenPermissions(DATA_DIR, 'dir');
+      audit('privacy.harden', { ok: result.ok, mode: result.mode, skipped: result.skipped });
+      return { ok: true, ...result, path: DATA_DIR };
+    }
+
+    case 'privacyRetentionApply': {
+      const policies = retentionPolicies(cfg);
+      const files = [];
+      for (const zone of zonesFromConfig(cfg)) {
+        if (!['logs', 'media'].includes(zone.id)) continue;
+        const days = policies[zone.id === 'logs' ? 'logs' : 'media'];
+        if (!days) continue;
+        for (const root of (Array.isArray(zone.paths) ? zone.paths : [zone.paths]).filter(Boolean)) {
+          const stack = [root];
+          while (stack.length) {
+            const dir = stack.pop();
+            let entries = [];
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+            for (const ent of entries) {
+              const full = path.join(dir, ent.name);
+              if (ent.isDirectory()) stack.push(full);
+              else if (ent.isFile()) {
+                try { files.push({ path: full, mtimeMs: fs.statSync(full).mtimeMs, kind: zone.id }); } catch { /* ignore */ }
+              }
+            }
+          }
+        }
+      }
+      const expired = [];
+      for (const kind of ['logs', 'media']) {
+        expired.push(...retentionPlan(files.filter((f) => f.kind === kind), { days: policies[kind] }));
+      }
+      let removed = 0;
+      if (body.dryRun !== true) {
+        for (const f of expired) { try { fs.unlinkSync(f.path); removed += 1; } catch { /* ignore */ } }
+        audit('privacy.retention_apply', { candidates: expired.length, removed });
+      }
+      return { ok: true, dryRun: body.dryRun === true, candidates: expired.length, removed, paths: expired.slice(0, 100).map((f) => f.path) };
+    }
+
+    case 'privacyThirdParty':
+      return { ok: true, markdown: thirdPartyNoticesMarkdown(), items: thirdPartyNotices() };
+
+    case 'licenseInfo': {
+      const rec = currentModels(cfg).find((m) => m.modelId === body.modelId || m.quantId === body.modelId);
+      return { ok: true, info: licenseInfo(rec || body.entry || {}), prompt: commercialPrompt(rec || body.entry || {}, cfg) };
+    }
+
+    case 'licensePromptSkip': {
+      const id = String(body.id || '').trim();
+      if (!id) throw new Error('缺少模型 id');
+      const list = new Set([...(cfg.privacy?.licensePromptSkip || []), id]);
+      patchConfig({ privacy: { licensePromptSkip: [...list].slice(-200) } });
+      return { ok: true, skipped: [...list] };
+    }
+
+    case 'confirmPhrase':
+      return { ok: true, phrase: confirmPhrase(String(body.verb || 'delete'), String(body.name || '')) };
+
+    case 'secureErase': {
+      const target = path.resolve(String(body.path || ''));
+      const allowedRoots = zonesFromConfig(cfg).filter((z) => ['media', 'logs', 'cache'].includes(z.id)).flatMap((z) => (Array.isArray(z.paths) ? z.paths : [z.paths])).filter(Boolean).map((p) => path.resolve(p));
+      if (!allowedRoots.some((root) => target === root || target.startsWith(root + path.sep))) throw new Error('只允许擦除生成物 / 日志 / 缓存目录内的文件');
+      if (!confirmMatches(String(body.verb || 'delete'), path.basename(target), body.confirm)) {
+        throw Object.assign(new Error(`确认词不匹配；请输入：${confirmPhrase(String(body.verb || 'delete'), path.basename(target))}`), { code: 'CONFIRM_REQUIRED', phrase: confirmPhrase(String(body.verb || 'delete'), path.basename(target)) });
+      }
+      const result = await secureErase(target, { overwrite: body.overwrite === true });
+      audit('privacy.secure_erase', { file: path.basename(target), bytes: result.bytes, overwritten: result.overwritten });
+      return { ok: true, ...result };
+    }
+
+    case 'securityPosture': {
+      return {
+        ok: true,
+        lan: lanSafety(cfg),
+        privilege: privilegeInfo(),
+        uac: uacAdvice(false),
+        bodyLimitBytes: bodyLimitBytes(cfg),
+        readOnly: cfg.lab?.readOnly === true,
+        privacyMode: privacyModePolicy(cfg),
+        sandbox: toolSandboxPolicy(cfg),
+        checks: {
+          spawn: checkSpawn('llama-server', ['--version']),
+          sandboxSample: checkToolPath(path.join(DATA_DIR, 'sample.txt'), toolSandboxPolicy(cfg)),
+        },
+      };
+    }
+
     case 'diagnostics': {
       const s = await snapshot();
       return buildDiagnostics(s);
@@ -1525,6 +2118,8 @@ export { VERSION };
 
 // 模块加载即开始监听；boot() 可能因为已有实例/HMR 不再执行，不能只依赖 boot。
 startModelWatcher();
+startDownloadSchedule(loadConfig);
+
 
 
 

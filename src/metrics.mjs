@@ -18,6 +18,10 @@ let totalTtftMs = 0;
 let ttftSamples = 0;
 let cacheHits = 0;
 let cacheSamples = 0;
+let specDraftTokens = 0;
+let specAcceptedTokens = 0;
+let specSteps = 0;
+let specSamples = 0;
 let lastRequestAt = '';
 
 function bump(map, key) {
@@ -29,6 +33,7 @@ export function startRequest(info = {}) {
   const id = ++seq;
   const row = {
     id,
+    reqId: String(info.reqId || ''),
     at: new Date().toISOString(),
     startedAt: Date.now(),
     model: String(info.model || ''),
@@ -71,6 +76,21 @@ export function finishRequest(id, info = {}) {
     : 0;
   row.cachedTokens = Number(info.cachedTokens) || 0;
   row.finishReason = String(info.finishReason || '');
+  // W2-D4：投机解码的本次窗口；普通对话应为 drafts=0。
+  if (info.spec && typeof info.spec === 'object') {
+    row.spec = {
+      draftTokens: Number(info.spec.draftTokens) || 0,
+      acceptedTokens: Number(info.spec.acceptedTokens) || 0,
+      steps: Number(info.spec.steps) || 0,
+      acceptRatePct: Number(info.spec.acceptRatePct) || 0,
+      at: info.spec.at || row.at,
+      source: info.spec.source || 'llamacpp-metrics',
+    };
+    specDraftTokens += row.spec.draftTokens;
+    specAcceptedTokens += row.spec.acceptedTokens;
+    specSteps += row.spec.steps;
+    specSamples += 1;
+  }
   if (row.status === 'ok') ok += 1;
   else failed += 1;
   if (row.errorCode) bump(errors, row.errorCode);
@@ -92,7 +112,7 @@ export function recordQueueReject() {
 
 export function metricsSnapshot() {
   const activeRows = [...active.values()].map((r) => ({
-    id: r.id, model: r.model, route: r.route, stream: r.stream, sinceMs: Date.now() - r.startedAt,
+    id: r.id, reqId: r.reqId, model: r.model, route: r.route, stream: r.stream, sinceMs: Date.now() - r.startedAt,
   }));
   const avgTtft = ttftSamples ? Math.round((totalTtftMs / ttftSamples) * 10) / 10 : 0;
   const avgTokensPerSec = totalGenerationMs > 0 && totalCompletionTokens
@@ -118,6 +138,13 @@ export function metricsSnapshot() {
     totalProcessingMs: Math.round(totalGenerationMs),
     cacheRatePct: cacheRate,
     failureRatePct: failureRate,
+    spec: {
+      draftTokens: specDraftTokens,
+      acceptedTokens: specAcceptedTokens,
+      steps: specSteps,
+      samples: specSamples,
+      acceptRatePct: specDraftTokens > 0 ? Math.round((specAcceptedTokens / specDraftTokens) * 1000) / 10 : 0,
+    },
     routes: { ...routes },
     errors: { ...errors },
     lastRequestAt,
