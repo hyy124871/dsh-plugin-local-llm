@@ -2,14 +2,14 @@
   "name": "dsh-plugin-local-llm",
   "version": "1.0.6-Beta",
   "displayName": "本地模型 · 1.0.6 Beta",
-  "builtAt": "2026-12-13T02:50:21.402Z",
-  "commit": "25c6f1a0466eae7ff06c5133ce58ce998f564d73-local",
+  "builtAt": "2026-12-13T02:59:08.830Z",
+  "commit": "25d96f1d19e0cb3d3054d82c6d0243a92badee53-local",
   "withRuntime": true,
   "runtimeMode": "full",
   "entry": "src/index.mjs",
   "srcFiles": 54,
   "runtimeFiles": 167,
-  "totalFiles": 365,
+  "totalFiles": 366,
   "node": "v22.23.2",
   "platform": "win32",
   "arch": "x64",
@@ -856,8 +856,8 @@
     },
     {
       "path": "assets/vendor-icons/google.png",
-      "bytes": 21796,
-      "sha256": "1d575ee986c42bd2bdf14877f272f1d3a71a7c112c7f569430fbda0cbd962c60"
+      "bytes": 16876,
+      "sha256": "27477a9e8653b34e494947110ff290add7dd340ae46e68e20709c0781e4ce265"
     },
     {
       "path": "assets/vendor-icons/longcat.png",
@@ -881,8 +881,8 @@
     },
     {
       "path": "assets/vendor-icons/sensenova.png",
-      "bytes": 9206,
-      "sha256": "3ada1eb21484085b9606550ca9c8c41bf1ea05080b6d5f4f1a029f72f69fda15"
+      "bytes": 9171,
+      "sha256": "778f0c1c82bbfa0b26f0d771ddf84d573a04dcdef3b1b81497cd7759dd40205c"
     },
     {
       "path": "assets/vendor-icons/stability.png",
@@ -1121,13 +1121,13 @@
     },
     {
       "path": "docs/release-checklist.json",
-      "bytes": 5610,
-      "sha256": "f5bc616bc40880f8170c62cab9d9078a19d26614757b15531d00dabd0842a1ff"
+      "bytes": 5588,
+      "sha256": "09e2bb19dc8015d1b97a4812d381e36c761b656d093ff0c7f69e1d5cc4f49935"
     },
     {
       "path": "docs/release-checklist.md",
-      "bytes": 3660,
-      "sha256": "219241f716f29ad19468a951ee82bbd391d838d7799d38fcd51b056a745ae9ef"
+      "bytes": 3638,
+      "sha256": "2a6ffa7712e28d9c97c5effeac327481ba0ea0fe0f00983bebdc5193908e5cf8"
     },
     {
       "path": "docs/tech-debt.md",
@@ -1150,14 +1150,19 @@
       "sha256": "a9fecb1086599d9f3ecfe8cebf147613fe5f72a45a7ba13c7a236c00e7db3c1b"
     },
     {
+      "path": "docs/vendor-icons-preview.png",
+      "bytes": 61241,
+      "sha256": "13958e544d67dfd657587b3685c9136644152d9f6fbe7755c43957de47219519"
+    },
+    {
       "path": "INSTALL.md",
       "bytes": 3260,
       "sha256": "9daeb32736f93b3a37ca05c2032bb9ffcf158785000d0730b867ee1df9eded5d"
     },
     {
       "path": "lib/client.js",
-      "bytes": 557748,
-      "sha256": "5e6edb39aea60efce6adf9144cf379d3032575e67945a021ac076fa2a2a6c0c7"
+      "bytes": 551140,
+      "sha256": "0474c0422cb402b4fc848d043be47922e5063b603558893a1096abbc60c0d050"
     },
     {
       "path": "LICENSE",
